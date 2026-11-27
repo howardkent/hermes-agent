@@ -119,6 +119,14 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    disk_pressure: Optional[dict[str, Any]] = None
+    """Disk pressure observation for this tick (IMPL-C). Present only when
+    ``kanban.housekeeping.enabled`` is true and a statvfs sample was taken.
+    Keys: tier, used_pct, free_bytes, inodes_used_pct, holds_new_worktree_spawns,
+    holds_all_new_spawns, reason, hysteresis_pending, sample_at."""
+    disk_pressure_holds: list[tuple[str, str, str]] = field(default_factory=list)
+    """``(task_id, workspace_kind, reason)`` for spawns held by disk pressure.
+    Visible hold reasons mirror memory-pressure deferral semantics."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -133,6 +141,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    disk_tier: Optional[str] = None
     for res in results:
         if res is None:
             continue
@@ -144,9 +153,15 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.disk_pressure_holds:
+            counts["disk_pressure_held"] = counts.get("disk_pressure_held", 0) + len(res.disk_pressure_holds)
+        if res.disk_pressure and isinstance(res.disk_pressure.get("tier"), str):
+            disk_tier = res.disk_pressure["tier"]
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    if disk_tier:
+        parts.append(f"disk_pressure={disk_tier}")
     return ", ".join(parts)
 
 
@@ -1675,6 +1690,20 @@ MEMORY_GUARD_MB_PER_WORKER = 512
 DERIVED_MAX_IN_PROGRESS_FLOOR = 2
 DERIVED_MAX_IN_PROGRESS_CEILING = 8
 
+# ---------------------------------------------------------------------------
+# Disk-pressure dispatch guard (IMPL-C, peak-hermes#1 R3 §4, §15, §17).
+# Default-off: when kanban.housekeeping.enabled is false, no sampling/holds.
+# ---------------------------------------------------------------------------
+
+GiB = 1024 ** 3
+DISK_TIER_ORDER = ("normal", "proactive", "immediate", "critical", "hard")
+_DISK_TIER_RANK = {name: i for i, name in enumerate(DISK_TIER_ORDER)}
+
+# Process-local hysteresis state keyed by resolved kanban root path. Values are
+# {"tier": str, "pending_exit": {"target": str, "first_at": float}|None}.
+# Entries are trimmed opportunistically; bounded by number of active boards.
+_disk_pressure_hysteresis: dict[str, dict[str, Any]] = {}
+
 
 def _system_memory_sample() -> dict:
     """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
@@ -1808,6 +1837,354 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
         return "unknown"
 
 
+# ---------------------------------------------------------------------------
+# Disk pressure (IMPL-C)
+# ---------------------------------------------------------------------------
+
+
+def _kanban_housekeeping_cfg() -> dict[str, Any]:
+    """Read ``kanban.housekeeping`` config; returns empty dict on failure."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = (load_config_readonly() or {}).get("kanban", {})
+        hk = cfg.get("housekeeping")
+        return hk if isinstance(hk, dict) else {}
+    except Exception:
+        return {}
+
+
+def _disk_pressure_enabled(hk: Optional[Mapping[str, Any]] = None) -> bool:
+    hk = _kanban_housekeeping_cfg() if hk is None else hk
+    return bool(hk.get("enabled", False))
+
+
+def _disk_cfg(hk: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    hk = _kanban_housekeeping_cfg() if hk is None else hk
+    disk = hk.get("disk")
+    return dict(disk) if isinstance(disk, dict) else {}
+
+
+def _positive_int_cfg(value: Any, default: int, *, minimum: int = 0) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= minimum else default
+
+
+def _positive_float_cfg(value: Any, default: float, *, minimum: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= minimum else default
+
+
+def _disk_pressure_root(board: Optional[str]) -> Path:
+    """Filesystem root for statvfs sampling: the kanban board root."""
+    try:
+        db_path = _kb.kanban_db_path(board=board)
+        # <board>/kanban.db -> board root
+        return db_path.expanduser().resolve().parent
+    except Exception:
+        try:
+            from hermes_constants import get_hermes_home
+
+            return get_hermes_home().expanduser().resolve()
+        except Exception:
+            return Path.cwd().resolve()
+
+
+def _disk_pressure_sample(path: Path) -> Optional[dict[str, Any]]:
+    """One statvfs sample for ``path``. Returns None on unreadable FS."""
+    try:
+        st = os.statvfs(path)
+    except Exception:
+        return None
+    f_blocks = int(getattr(st, "f_blocks", 0) or 0)
+    f_bfree = int(getattr(st, "f_bfree", 0) or 0)
+    f_bavail = int(getattr(st, "f_bavail", 0) or 0)
+    f_frsize = int(getattr(st, "f_frsize", 0) or 0) or int(getattr(st, "f_bsize", 0) or 0)
+    f_files = int(getattr(st, "f_files", 0) or 0)
+    f_ffree = int(getattr(st, "f_ffree", 0) or 0)
+    if f_blocks <= 0 or f_frsize <= 0:
+        return None
+    total_bytes = f_blocks * f_frsize
+    free_bytes = f_bavail * f_frsize
+    # Used percent by blocks (df-style): (blocks - bfree) / blocks.
+    used_pct = ((f_blocks - f_bfree) / f_blocks) * 100.0
+    inodes_used_pct = None
+    if f_files > 0:
+        inodes_used_pct = ((f_files - f_ffree) / f_files) * 100.0
+    return {
+        "total_bytes": total_bytes,
+        "free_bytes": free_bytes,
+        "used_pct": round(used_pct, 2),
+        "inodes_used_pct": round(inodes_used_pct, 2) if inodes_used_pct is not None else None,
+        "mount_hint": str(path),
+    }
+
+
+def _disk_tier_from_sample(sample: Mapping[str, Any], disk_cfg: Mapping[str, Any]) -> str:
+    """Raw tier from a single observation (no hysteresis)."""
+    free_bytes = int(sample.get("free_bytes") or 0)
+    used_pct = float(sample.get("used_pct") or 0.0)
+    inodes = sample.get("inodes_used_pct")
+    inodes_used_pct = float(inodes) if inodes is not None else None
+
+    free_target = _positive_int_cfg(disk_cfg.get("free_target_bytes"), 20 * GiB, minimum=1)
+    immediate_free = _positive_int_cfg(disk_cfg.get("immediate_free_bytes"), 16 * GiB, minimum=1)
+    critical_free = _positive_int_cfg(disk_cfg.get("critical_free_bytes"), 8 * GiB, minimum=1)
+    hard_free = _positive_int_cfg(disk_cfg.get("hard_free_bytes"), 2 * GiB, minimum=1)
+    proactive_used = _positive_float_cfg(disk_cfg.get("proactive_used_pct"), 70.0)
+    immediate_used = _positive_float_cfg(disk_cfg.get("immediate_used_pct"), 80.0)
+    critical_used = _positive_float_cfg(disk_cfg.get("critical_used_pct"), 90.0)
+    inode_critical = _positive_float_cfg(disk_cfg.get("inode_critical_pct"), 90.0)
+
+    if free_bytes < hard_free:
+        return "hard"
+    if used_pct >= critical_used or free_bytes < critical_free or (
+        inodes_used_pct is not None and inodes_used_pct >= inode_critical
+    ):
+        return "critical"
+    if used_pct >= immediate_used or free_bytes < immediate_free:
+        return "immediate"
+    if used_pct >= proactive_used or free_bytes < free_target:
+        return "proactive"
+    return "normal"
+
+
+def _disk_hysteresis_state_key(board: Optional[str]) -> str:
+    try:
+        return str(_disk_pressure_root(board))
+    except Exception:
+        return f"board:{board or 'default'}"
+
+
+def _disk_exit_conditions_met(
+    current_tier: str, target_tier: str, sample: Mapping[str, Any], disk_cfg: Mapping[str, Any]
+) -> bool:
+    """R3 §17.3: exit conditions for downward tier transitions."""
+    free_bytes = int(sample.get("free_bytes") or 0)
+    used_pct = float(sample.get("used_pct") or 0.0)
+    inodes = sample.get("inodes_used_pct")
+    inodes_used_pct = float(inodes) if inodes is not None else 0.0
+
+    free_target = _positive_int_cfg(disk_cfg.get("free_target_bytes"), 20 * GiB, minimum=1)
+    critical_free_exit = 10 * GiB  # pinned R3 §4/§17
+    hard_free_exit = 4 * GiB      # pinned R3 §4/§17
+    inode_recovery = 85.0         # pinned R3 §17
+
+    if current_tier == "hard" and target_tier in ("critical", "immediate", "proactive", "normal"):
+        # hard -> critical exit: free >= 4GiB ∧ inodes <= 85%
+        return free_bytes >= hard_free_exit and inodes_used_pct <= inode_recovery
+    if current_tier == "critical" and target_tier in ("immediate", "proactive", "normal"):
+        # critical -> immediate: used <= 85% ∧ free >= 10 GiB ∧ inodes <= 85%
+        return used_pct <= 85.0 and free_bytes >= critical_free_exit and inodes_used_pct <= inode_recovery
+    if current_tier == "immediate" and target_tier in ("proactive", "normal"):
+        return used_pct <= 75.0 and free_bytes >= 18 * GiB
+    if current_tier == "proactive" and target_tier == "normal":
+        return used_pct < 70.0 and free_bytes >= free_target
+    return False
+
+
+def _apply_disk_hysteresis(
+    raw_tier: str,
+    sample: Mapping[str, Any],
+    *,
+    board: Optional[str],
+    disk_cfg: Mapping[str, Any],
+    now: Optional[float] = None,
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """Apply R3 §17 hysteresis. Entry immediate; exit requires 2 observations
+    >= hysteresis_observation_seconds apart with exit conditions satisfied."""
+    now_ts = float(time.time() if now is None else now)
+    key = _disk_hysteresis_state_key(board)
+    obs_gap = _positive_int_cfg(disk_cfg.get("hysteresis_observation_seconds"), 300, minimum=0)
+    state = _disk_pressure_hysteresis.get(key)
+    if not isinstance(state, dict):
+        state = {"tier": raw_tier, "pending_exit": None}
+        _disk_pressure_hysteresis[key] = state
+        return raw_tier, None
+
+    current_tier = str(state.get("tier") or "normal")
+    if current_tier not in _DISK_TIER_RANK:
+        current_tier = "normal"
+    raw_rank = _DISK_TIER_RANK.get(raw_tier, 0)
+    cur_rank = _DISK_TIER_RANK.get(current_tier, 0)
+
+    # Entry is immediate (no hysteresis).
+    if raw_rank >= cur_rank:
+        state["tier"] = raw_tier
+        state["pending_exit"] = None
+        return raw_tier, None
+
+    # Downward move: require exit conditions for the current tier and two
+    # observations >= obs_gap apart.
+    if not _disk_exit_conditions_met(current_tier, raw_tier, sample, disk_cfg):
+        state["pending_exit"] = None
+        return current_tier, None
+
+    pending = state.get("pending_exit")
+    if not isinstance(pending, dict) or pending.get("target") != raw_tier:
+        state["pending_exit"] = {"target": raw_tier, "first_at": now_ts}
+        return current_tier, {"target": raw_tier, "first_at": now_ts, "ready_at": now_ts + obs_gap}
+
+    first_at = float(pending.get("first_at") or now_ts)
+    if now_ts - first_at < obs_gap:
+        return current_tier, {"target": raw_tier, "first_at": first_at, "ready_at": first_at + obs_gap}
+
+    # Second qualifying observation far enough apart.
+    state["tier"] = raw_tier
+    state["pending_exit"] = None
+    return raw_tier, None
+
+
+def _evaluate_disk_pressure(
+    *, board: Optional[str], now: Optional[float] = None
+) -> Optional[dict[str, Any]]:
+    """Evaluate disk pressure for this tick. Returns None when disabled or
+    when sampling is unavailable (fail-open, never brick dispatch)."""
+    hk = _kanban_housekeeping_cfg()
+    if not _disk_pressure_enabled(hk):
+        return None
+    disk_cfg = _disk_cfg(hk)
+    root = _disk_pressure_root(board)
+    sample = _disk_pressure_sample(root)
+    if not sample:
+        return None
+    now_ts = float(time.time() if now is None else now)
+    raw_tier = _disk_tier_from_sample(sample, disk_cfg)
+    tier, pending = _apply_disk_hysteresis(raw_tier, sample, board=board, disk_cfg=disk_cfg, now=now_ts)
+
+    holds_new_worktree = tier in ("critical", "hard")
+    holds_all = tier == "hard"
+    reason = None
+    if tier == "hard":
+        reason = "disk_pressure_hard"
+    elif tier == "critical":
+        reason = "disk_pressure_critical"
+
+    return {
+        "tier": tier,
+        "raw_tier": raw_tier,
+        "used_pct": sample["used_pct"],
+        "free_bytes": sample["free_bytes"],
+        "total_bytes": sample["total_bytes"],
+        "inodes_used_pct": sample["inodes_used_pct"],
+        "holds_new_worktree_spawns": holds_new_worktree,
+        "holds_all_new_spawns": holds_all,
+        "reason": reason,
+        "hysteresis_pending": pending,
+        "sample_at": now_ts,
+        "root": str(root),
+    }
+
+
+def _task_is_retry_chain(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Best-effort retry-chain detection for F5. If uncertain, fail closed for
+    the low-disk exception (return True) only when the task clearly has prior
+    failed attempts; absence of evidence is treated as not-retry."""
+    try:
+        row = conn.execute(
+            "SELECT consecutive_failures, last_failure_error FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is not None:
+            failures = int(row[0] or 0)
+            if failures > 0:
+                return True
+        # Also treat explicit retry markers in recent events as retry chain.
+        ev = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind IN ('retry_scheduled','retried','spawn_failed') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return ev is not None
+    except Exception:
+        return False
+
+
+def _task_low_disk_exception_allowed(
+    conn: sqlite3.Connection,
+    task_row: sqlite3.Row,
+    disk_pressure: Mapping[str, Any],
+) -> tuple[bool, str]:
+    """F5 §15.2 bounded scratch exception. Returns (allowed, reason_if_denied)."""
+    task_id = str(task_row["id"])
+    hk = _kanban_housekeeping_cfg()
+    disk_cfg = _disk_cfg(hk)
+    budget = _positive_int_cfg(disk_cfg.get("scratch_spawn_budget_bytes"), 50 * 1024 * 1024, minimum=1)
+    safety_factor = _positive_int_cfg(disk_cfg.get("scratch_spawn_safety_factor"), 2, minimum=1)
+    max_concurrent = _positive_int_cfg(disk_cfg.get("max_concurrent_low_disk_spawns"), 2, minimum=0)
+
+    # Task metadata may override budget/duration.
+    duration_class = "short"
+    try:
+        meta_raw = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if meta_raw is not None:
+            import json as _json
+            meta = _json.loads(meta_raw[0] or "{}")
+            if isinstance(meta, dict):
+                task_budget = meta.get("estimated_workspace_budget_bytes") or meta.get("scratch_spawn_budget_bytes")
+                if task_budget is not None:
+                    budget = _positive_int_cfg(task_budget, budget, minimum=1)
+                dc = str(meta.get("duration_class") or meta.get("expected_duration_class") or "short").lower()
+                if dc in ("short", "long_running", "long"):
+                    duration_class = "long_running" if dc in ("long_running", "long") else "short"
+    except Exception:
+        pass
+
+    if _task_is_retry_chain(conn, task_id):
+        return False, "disk_pressure_critical_retry_chain"
+    if duration_class != "short":
+        return False, "disk_pressure_critical_long_running"
+    free_bytes = int(disk_pressure.get("free_bytes") or 0)
+    if free_bytes <= budget * safety_factor:
+        return False, "disk_pressure_critical_no_budget"
+    # Concurrency cap: count running scratch tasks as in-flight low-disk exceptions
+    # only under critical tier; conservative approximation.
+    try:
+        in_flight = int(conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND workspace_kind = 'scratch'"
+        ).fetchone()[0])
+    except Exception:
+        in_flight = 0
+    if in_flight >= max_concurrent:
+        return False, "disk_pressure_critical_low_disk_cap"
+    return True, ""
+
+
+_disk_gc_last_attempt_at: dict[str, float] = {}
+
+
+def _maybe_trigger_disk_gc(*, board: Optional[str], tier: str, disk_pressure: Mapping[str, Any]) -> None:
+    """Best-effort pressure-triggered gc hook. Uses the same gc entrypoint
+    (IMPL-A/B1) when available. Pressure never shortens grace or weakens
+    predicates; this only asks gc to run sooner/rate-limited."""
+    hk = _kanban_housekeeping_cfg()
+    min_interval_h = _positive_float_cfg(hk.get("min_gc_interval_hours"), 6.0, minimum=0.0)
+    now = time.time()
+    key = f"{board or 'default'}:{tier}"
+    last = _disk_gc_last_attempt_at.get(key, 0.0)
+    if tier == "proactive" and min_interval_h > 0 and (now - last) < min_interval_h * 3600:
+        return
+    _disk_gc_last_attempt_at[key] = now
+
+    for mod_name, fn_name in (
+        ("hermes_cli.kanban_ops", "run_housekeeping_gc"),
+        ("hermes_cli.kanban_ops", "gc"),
+        ("hermes_cli.kanban_gc", "run_gc"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[fn_name])
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                fn(board=board, trigger="disk_pressure", tier=tier)
+                return
+        except Exception:
+            continue
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -1928,6 +2305,23 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
+    disk_hold_reason = _disk_hold_reason_for_task(conn, row, result.disk_pressure)
+    if disk_hold_reason is not None:
+        result.disk_pressure_holds.append((task_id, str(row["workspace_kind"] or "scratch"), disk_hold_reason))
+        if not dry_run:
+            try:
+                with _kb.write_txn(conn):
+                    last = conn.execute(
+                        "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)
+                    ).fetchone()
+                    payload = _kb._json_or_null({"reason": disk_hold_reason, "tier": (result.disk_pressure or {}).get("tier")})
+                    if last is None or last["kind"] != "disk_pressure_held" or last["payload"] != payload:
+                        _kb._append_event(conn, task_id, "disk_pressure_held", {"reason": disk_hold_reason, "tier": (result.disk_pressure or {}).get("tier")})
+            except Exception:
+                pass
+        return False
+
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -2071,6 +2465,23 @@ def _tick_spawn_budget(
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
 
+    # Disk-pressure evaluation (IMPL-C): runs in the tick/gateway thread, so
+    # heartbeat stalls cannot block it (AC-3). Default-off when housekeeping
+    # is disabled. Compute before memory early-return so pressure is still
+    # reported on a memory-critical tick.
+    disk_pressure = _evaluate_disk_pressure(board=board)
+    if disk_pressure is not None:
+        result.disk_pressure = disk_pressure
+        tier = str(disk_pressure.get("tier") or "normal")
+        if tier in ("proactive", "immediate", "critical", "hard"):
+            _kb._log.info(
+                "kanban dispatch: disk pressure tier=%s used_pct=%s free_bytes=%s inodes_used_pct=%s",
+                tier, disk_pressure.get("used_pct"), disk_pressure.get("free_bytes"),
+                disk_pressure.get("inodes_used_pct"),
+            )
+        if tier in ("proactive", "immediate", "critical", "hard"):
+            _maybe_trigger_disk_gc(board=board, tier=tier, disk_pressure=disk_pressure)
+
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
     # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
@@ -2091,16 +2502,64 @@ def _tick_spawn_budget(
                 "limiting to at most 1 new worker this tick"
             )
             spawn_budget = 1
+
+    # Hard disk tier: hold ALL new spawns (any kind). Running workers unaffected.
+    if disk_pressure is not None and disk_pressure.get("holds_all_new_spawns"):
+        _kb._log.warning(
+            "kanban dispatch: disk pressure hard; holding all new spawns (deferred, not dropped)"
+        )
+        return False, None
+
     return True, spawn_budget
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, workspace_kind FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+
+
+def _disk_hold_reason_for_task(
+    conn: sqlite3.Connection, task_row: sqlite3.Row, disk_pressure: Optional[Mapping[str, Any]]
+) -> Optional[str]:
+    """Return a disk-pressure hold reason for this task, or None if spawnable."""
+    if not disk_pressure:
+        return None
+    tier = str(disk_pressure.get("tier") or "normal")
+    if tier == "hard":
+        return "disk_pressure_hard"
+    if tier != "critical":
+        return None
+    kind = str(task_row["workspace_kind"] or "scratch").lower()
+    if kind == "worktree":
+        return "disk_pressure_critical"
+    # Scratch under critical: bounded low-disk exception (F5 §15.2).
+    allowed, reason = _task_low_disk_exception_allowed(conn, task_row, disk_pressure)
+    return None if allowed else reason
+
+
+def _record_disk_pressure_holds(conn: sqlite3.Connection, result: DispatchResult, *, board: Optional[str]) -> None:
+    """Record visible hold reasons for queued tasks when disk pressure blocks."""
+    dp = result.disk_pressure
+    if not dp:
+        return
+    tier = str(dp.get("tier") or "normal")
+    if tier not in ("critical", "hard"):
+        return
+    rows = conn.execute(
+        "SELECT id, assignee, workspace_kind FROM tasks "
+        "WHERE status IN ('ready', 'review') AND claim_lock IS NULL "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    for row in rows:
+        reason = _disk_hold_reason_for_task(conn, row, dp)
+        if not reason:
+            continue
+        kind = str(row["workspace_kind"] or "scratch")
+        result.disk_pressure_holds.append((str(row["id"]), kind, reason))
 
 
 def _any_spawnable_review(
@@ -2182,6 +2641,7 @@ def _dispatch_once_locked(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     if not may_spawn:
+        _record_disk_pressure_holds(conn, result, board=board)
         return result
 
     ready_rows = _lane_rows(conn, "ready")

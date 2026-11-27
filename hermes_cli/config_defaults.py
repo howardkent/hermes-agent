@@ -1895,6 +1895,41 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Disk-pressure dispatch gating (IMPL-C, peak-hermes#1 R3). Default-off: no
+        # pressure evaluation or spawn holds when enabled=false. Floors are bytes.
+        "housekeeping": {
+            "enabled": False,
+            "interval_hours": 24,
+            "min_gc_interval_hours": 6,
+            "pass_budget_seconds": 300,
+            "workspaces": {"grace_days": 3},
+            "worktrees": {"grace_days": 7, "archive_retention_days": 30},
+            "events_retention_days": 30,
+            "worker_log_retention_days": 30,
+            "holds": [],
+            "disk": {
+                "free_target_bytes": 21474836480,      # 20 GiB
+                "immediate_free_bytes": 17179869184,   # 16 GiB
+                "critical_free_bytes": 8589934592,     # 8 GiB
+                "hard_free_bytes": 2147483648,         # 2 GiB
+                "proactive_used_pct": 70,
+                "immediate_used_pct": 80,
+                "critical_used_pct": 90,
+                "inode_critical_pct": 90,
+                "hysteresis_pct": 5,
+                # Hysteresis exit observation spacing (seconds). Two observations
+                # >= this apart required to exit critical/hard tiers.
+                "hysteresis_observation_seconds": 300,
+                # Bounded low-disk scratch exception (F5 R3 §15.2).
+                "scratch_spawn_budget_bytes": 52428800,  # 50 MiB
+                "scratch_spawn_safety_factor": 2,
+                "max_concurrent_low_disk_spawns": 2,
+            },
+            "report_only_roots": [
+                "~/.local", "~/.codex", "~/.rustup", "~/.cache",
+                "~/.gemini", "~/go", "~/dev",
+            ],
+        },
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
