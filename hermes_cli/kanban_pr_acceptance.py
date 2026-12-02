@@ -471,7 +471,10 @@ def _default_base(pr: dict) -> bool:
 
 def _local_acceptance_basis(repo: str, number: int, pr: dict, sha: str,
                             profile_home: str | None) -> dict | None:
-    if pr["state"] == "closed" and pr.get("merged") is True:
+    # A merged PR has state="closed" and either merged=true or a non-null merged_at timestamp.
+    # Check merged first (primary field), fall back to merged_at for robustness against
+    # any API response variation where merged might not be exactly boolean True.
+    if pr["state"] == "closed" and (pr.get("merged") is True or pr.get("merged_at")):
         return {"kind": "merged"}
     if pr["state"] != "open":
         return None
