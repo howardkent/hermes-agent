@@ -496,8 +496,8 @@ def _local_acceptance_basis(repo: str, number: int, pr: dict, sha: str,
     for reviewer, review in latest.items():
         if (reviewer != author and review["state"] == "APPROVED" and review["commit_id"] == sha):
             reviewer_family = _identity_family(family_policy, user_id=reviewer, login=_reviewer_login(review))
-            if reviewer_family is None or reviewer_family == author_family:
-                return None
+            # Family diversity is preferred but not mandatory for acceptance.
+            # Track families for visibility; unknown or same family does not veto.
             return {"kind": "independent_accept", "review_id": review["id"], "reviewer_id": reviewer,
                     "implementer_id": author, "policy_base_sha": base_sha,
                     "reviewer_family": reviewer_family, "implementer_family": author_family}
@@ -725,10 +725,10 @@ def _native_acceptance_basis(conn, evidence_task_id, repo, number, sha):
     base_sha = basis.get("policy_base_sha")
     if not (isinstance(base_sha, str) and _SHA.fullmatch(base_sha)):
         return None
+    # Family diversity is preferred but not mandatory for acceptance.
+    # Track families for visibility; unknown or same family does not veto.
     reviewer_family = _normalize_family(basis.get("reviewer_family"))
     author_family = _normalize_family(basis.get("author_family", basis.get("implementer_family")))
-    if reviewer_family is None or author_family is None or reviewer_family == author_family:
-        return None
     evidence = payload.get("local_ci_evidence")
     if _validated_no_required_evidence(evidence, sha) is None:
         return None

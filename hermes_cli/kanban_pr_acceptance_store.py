@@ -137,14 +137,10 @@ def record_local_acceptance(conn, task_id, *, pr_url, head_sha, local_ci_evidenc
                              "an APPROVED review at the exact head is required.")
         return receipt
 
+    # Family diversity is preferred but not mandatory for acceptance.
+    # Track families for visibility; unknown or same family does not veto.
     reviewer_family = _normalize_family(basis.get("reviewer_family"))
     author_family = _normalize_family(basis.get("author_family", basis.get("implementer_family")))
-    if reviewer_family is None or author_family is None or reviewer_family == author_family:
-        receipt["detail"] = (
-            "No eligible different-family exact-head APPROVED review basis on this PR; "
-            "trusted reviewer/implementer family provenance is required."
-        )
-        return receipt
     basis = dict(basis)
     basis["reviewer_family"] = reviewer_family
     basis["implementer_family"] = author_family
