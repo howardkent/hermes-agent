@@ -92,6 +92,7 @@ class TestRestorePrimaryRuntime:
         clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
         monkeypatch.setattr("agent.agent_runtime_helpers.time", clock)
         monkeypatch.setattr("agent.chat_completion_helpers.time", clock)
+        monkeypatch.setattr("hermes_time.deadline_clock", lambda: now)
 
         earlier = {"provider": "openrouter", "model": "earlier"}
         later = {"provider": "deepseek", "model": "later"}
