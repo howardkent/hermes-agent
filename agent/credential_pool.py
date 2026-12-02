@@ -864,6 +864,7 @@ def persist_pool_entries(
     removed_ids: Optional[Iterable[str]] = None,
     status_cleared_ids: Optional[Iterable[str]] = None,
     token_bases: Optional[dict[str, tuple[Any, Any]]] = None,
+    auth_file: Optional[Path] = None,
 ) -> Optional[list[dict[str, Any]]]:
     """Persist a provider's pool rows to the store that OWNS them.
 
@@ -894,7 +895,7 @@ def persist_pool_entries(
             return None
     return write_credential_pool(
         provider, payloads, removed_ids=removed_ids, status_cleared_ids=status_cleared_ids,
-        token_bases=token_bases,
+        token_bases=token_bases, auth_file=auth_file,
     )
 
 
@@ -951,7 +952,7 @@ class _RefreshDone(Exception):
 
 
 class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin):
-    def __init__(self, provider: str, entries: list[PooledCredential]):
+    def __init__(self, provider: str, entries: list[PooledCredential], *, hermes_home: Optional[Path] = None):
         self.provider = provider
         self._entries = sorted(entries, key=lambda entry: entry.priority)
         self._current_id: Optional[str] = None
@@ -973,6 +974,17 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # the caller's 401 retry loop runs unbounded. Reset when a real entry is identified or an escape path returns
         # None.
         self._unmatched_rotation_streak: int = 0
+        # Hermetic store path for tests and multi-root deployments. When set, all store operations use this root
+        # instead of the global HERMES_HOME environment variable.
+        self._hermes_home: Optional[Path] = hermes_home
+
+    def _get_auth_file_path(self) -> Path:
+        """Return the auth.json path for this pool's store root."""
+        if self._hermes_home is not None:
+            return self._hermes_home / "auth.json"
+        # Fall back to global lookup (production path)
+        from hermes_constants import get_hermes_home
+        return get_hermes_home() / "auth.json"
 
     # ---- read accessors ---------------------------------------------------
 
@@ -1100,6 +1112,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             written = persist_pool_entries(
                 self.provider, [entry.to_dict() for entry in self._entries], removed_ids=removed_ids,
                 status_cleared_ids=status_cleared_ids, token_bases=self._persisted_token_pairs,
+                auth_file=self._get_auth_file_path(),
             )
             if written is not None:
                 self._adopt_written_rows(written)
@@ -2864,7 +2877,7 @@ def load_pool(provider: str) -> CredentialPool:
             )
         changed |= _normalize_pool_priorities(provider, entries)
 
-    pool = CredentialPool(provider, entries)
+    pool = CredentialPool(provider, entries, hermes_home=auth_mod.get_hermes_home())
     pool._persisted_token_pairs = auth_mod._token_pairs_by_id(raw_entries)
     pool._store_seen = seen_in_store(raw_entries) if _profile_owns_pool_provider(provider) else None  # rows it owns
     if changed:

@@ -405,7 +405,8 @@ class CredentialPoolModelCooldownMixin:
         Includes Anthropic per-model 429s, Codex model entitlements, usage-window model limits,
         and explicit provider allowance scopes (e.g. Go paid-subscription plan wall) that leave an
         independently eligible free route on the same key. A spent account-wide plan window and
-        unknown credential-wide billing/auth failures are not scoped."""
+        unknown credential-wide billing/auth failures are not scoped.
+        """
         from agent.credential_pool import FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED
 
         if account_window_spent(error_context):

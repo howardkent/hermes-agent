@@ -1085,6 +1085,7 @@ def write_credential_pool(
     removed_ids: Optional[Iterable[str]] = None,
     status_cleared_ids: Optional[Iterable[str]] = None,
     token_bases: Optional[dict[str, tuple[Any, Any]]] = None,
+    auth_file: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
     """Persist one provider's credential pool under auth.json.
 
@@ -1093,11 +1094,12 @@ def write_credential_pool(
     so a rotation/exhaustion rewrite never drops a concurrent credential. Entries in
     *status_cleared_ids* were cleared deliberately (``hermes auth reset``) and skip the
     recency merge, which would otherwise read their cleared ``last_status_at`` (None ->
-    epoch 0) as a stale snapshot and copy a still-binding cooldown back."""
+    epoch 0) as a stale snapshot and copy a still-binding cooldown back.
+    """
     removed = {rid for rid in (removed_ids or ()) if rid}
     bases = token_bases or {}
     with _auth_store_lock():
-        auth_store = _load_auth_store()
+        auth_store = _load_auth_store(auth_file)
         pool = _store_section(auth_store, "credential_pool")
         sanitized = [
             sanitize_borrowed_credential_payload(e, provider_id) if isinstance(e, dict) else e
@@ -1120,7 +1122,7 @@ def write_credential_pool(
             if disk_id and disk_id not in new_ids and disk_id not in removed:
                 merged.append(sanitize_borrowed_credential_payload(disk_entry, provider_id))
         pool[provider_id] = merged
-        _save_auth_store(auth_store)
+        _save_auth_store(auth_store, auth_file)
         return merged
 
 

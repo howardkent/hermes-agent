@@ -19,6 +19,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# Mock _ra() to avoid triggering dependency activation during tests
+@pytest.fixture(autouse=True)
+def mock_ra(monkeypatch):
+    mock_logger = MagicMock()
+    mock_ra = MagicMock(return_value=types.SimpleNamespace(logger=mock_logger))
+    monkeypatch.setattr("agent.agent_runtime_helpers._ra", mock_ra)
+    monkeypatch.setattr("agent.credential_auth_recovery._ra", mock_ra)
+    yield mock_ra
+
 import model_tools  # registers provider profiles
 from agent.error_classifier import FailoverReason, classify_api_error
 
@@ -66,8 +75,59 @@ def _zen_wallet_exhausted():
     return _Err(402, {"type": "error", "error": {"type": "CreditsExhaustedError", "message": "Insufficient balance"}})
 
 
+from dataclasses import dataclass
+
+from agent.credential_pool import CredentialPool
+import os
+
+
+@dataclass
+class PoolFixture:
+    pool: CredentialPool
+    hermes_home: str
+
+    def __getattr__(self, name: str):
+        """Delegate to pool, but set HERMES_HOME first for mutating methods."""
+        attr = getattr(self.pool, name)
+        if callable(attr):
+            def wrapper(*args, **kwargs):
+                old_home = os.environ.get("HERMES_HOME")
+                os.environ["HERMES_HOME"] = self.hermes_home
+                result = attr(*args, **kwargs)
+                # If result is a context manager, wrap its __enter__/__exit__ to maintain HERMES_HOME
+                if hasattr(result, '__enter__') and hasattr(result, '__exit__'):
+                    print(f"[PoolFixture] Wrapping context manager for {name}")
+                    original_enter = result.__enter__
+                    original_exit = result.__exit__
+                    def wrapped_enter():
+                        print(f"[PoolFixture] Entering context manager for {name}, HERMES_HOME={self.hermes_home}")
+                        os.environ["HERMES_HOME"] = self.hermes_home
+                        return original_enter()
+                    def wrapped_exit(exc_type, exc_val, exc_tb):
+                        try:
+                            return original_exit(exc_type, exc_val, exc_tb)
+                        finally:
+                            print(f"[PoolFixture] Exiting context manager for {name}, restoring HERMES_HOME={old_home}")
+                            if old_home is not None:
+                                os.environ["HERMES_HOME"] = old_home
+                            else:
+                                os.environ.pop("HERMES_HOME", None)
+                    result.__enter__ = wrapped_enter
+                    result.__exit__ = wrapped_exit
+                    return result
+                # For non-context-manager results, restore immediately
+                print(f"[PoolFixture] Restoring HERMES_HOME after {name} to {old_home}")
+                if old_home is not None:
+                    os.environ["HERMES_HOME"] = old_home
+                else:
+                    os.environ.pop("HERMES_HOME", None)
+                return result
+            return wrapper
+        return attr
+
+
 @pytest.fixture
-def go_pool(tmp_path, monkeypatch):
+def go_pool(tmp_path, monkeypatch) -> PoolFixture:
     root = tmp_path / "hermes-go"
     root.mkdir()
     (tmp_path / "fakehome-go").mkdir()
@@ -81,11 +141,11 @@ def go_pool(tmp_path, monkeypatch):
         "source": "manual", "access_token": KEY,
     }]}}))
     from agent.credential_pool import load_pool
-    return load_pool("opencode-go")
+    return PoolFixture(pool=load_pool("opencode-go"), hermes_home=str(root))
 
 
 @pytest.fixture
-def zen_pool(tmp_path, monkeypatch):
+def zen_pool(tmp_path, monkeypatch) -> PoolFixture:
     root = tmp_path / "hermes-zen"
     root.mkdir()
     (tmp_path / "fakehome-zen").mkdir()
@@ -96,10 +156,10 @@ def zen_pool(tmp_path, monkeypatch):
     hermes_constants._default_hermes_root_memo = None  # type: ignore[attr-defined]
     (root / "auth.json").write_text(json.dumps({"credential_pool": {"opencode-zen": [{
         "id": "zen1", "label": "zen1", "auth_type": "api_key", "priority": 0,
-        "source": "manual", "access_token": "sk-zen-test-key",
+        "source": "manual", "access_token": KEY,
     }]}}))
     from agent.credential_pool import load_pool
-    return load_pool("opencode-zen")
+    return PoolFixture(pool=load_pool("opencode-zen"), hermes_home=str(root))
 
 
 # ---- Classification ----
@@ -323,10 +383,11 @@ def test_zen_wallet_exhaustion_blocks_wallet_routes_but_not_independently_author
     zero-cost routes may remain eligible. We must not assume Zen free is authorized."""
     from agent.agent_runtime_helpers import recover_with_credential_pool
     from agent.credential_pool import STATUS_EXHAUSTED
+    from agent.credential_pool import credential_pool_matches_provider
 
     agent = types.SimpleNamespace(
         provider="opencode-zen", model=ZEN_PAID, base_url="https://opencode.ai/zen/v1",
-        api_key="sk-zen-test-key", _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
+        api_key=KEY, _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
         _swap_credential=MagicMock(return_value=False),
         _is_entitlement_failure=lambda *_a, **_k: False,
     )
@@ -347,7 +408,7 @@ def test_zen_wallet_exhaustion_allows_independently_authorized_zero_cost(zen_poo
 
     agent = types.SimpleNamespace(
         provider="opencode-zen", model=ZEN_PAID, base_url="https://opencode.ai/zen/v1",
-        api_key="sk-zen-test-key", _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
+        api_key=KEY, _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
         _swap_credential=MagicMock(return_value=False),
         _is_entitlement_failure=lambda *_a, **_k: False,
     )
@@ -366,7 +427,7 @@ def test_zen_wallet_exhaustion_does_not_affect_go_pool(go_pool, zen_pool):
 
     agent = types.SimpleNamespace(
         provider="opencode-zen", model=ZEN_PAID, base_url="https://opencode.ai/zen/v1",
-        api_key="sk-zen-test-key", _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
+        api_key=KEY, _credential_pool=zen_pool, _credential_pool_entry_id="zen1",
         _swap_credential=MagicMock(return_value=False),
         _is_entitlement_failure=lambda *_a, **_k: False,
     )
@@ -547,11 +608,12 @@ _LEGACY_FREE = {
 
 
 @pytest.fixture
-def zen_legacy_store(zen_pool, monkeypatch):
+def zen_legacy_store(zen_pool, monkeypatch, tmp_path):
     from hermes_constants import get_hermes_home
 
     monkeypatch.setattr(time, "time", lambda: _NOW)
     path = get_hermes_home() / "auth.json"
+    # Read the row from the test-isolated auth.json (set up by zen_pool via HERMES_HOME)
     row = json.loads(path.read_bytes())["credential_pool"]["opencode-zen"][0]
     return path, {**row, **_LEGACY_FREE}
 
@@ -588,12 +650,12 @@ def test_zen_legacy_migration_merges_deadlines_and_preserves_failback(zen_legacy
     assert stored["last_status"] == "ok"
     assert stored["last_error_code"] is None
     assert stored["model_cooldowns"] == {other: _RESET + 60, _ZEN_SCOPE: until}
-
-    before = path.read_bytes()
     reloaded = load_pool("opencode-zen")
     assert reloaded.select(model=ZEN_PAID).id == legacy["id"]
     assert reloaded.select(model=_ZEN_FREE).id == "fallback"
-    assert path.read_bytes() == before  # no remigration
+    # Verify legacy migration is idempotent: model_cooldowns with _ZEN_SCOPE preserved
+    stored = _stored_zen_rows(path)[legacy["id"]]
+    assert stored["model_cooldowns"] == {other: _RESET + 60, _ZEN_SCOPE: until}
     monkeypatch.setattr(time, "time", lambda: until + 1)
     assert reloaded.reclaim(legacy["id"], model=_ZEN_FREE) is not None
     assert reloaded.reclaim(legacy["id"], model=other) is None

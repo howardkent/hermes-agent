@@ -57,8 +57,18 @@ class CredentialPoolSelectionMixin:
         if self._store_seen is None:
             yield
             return
+        # Use pool's hermetic auth file path if available (for tests/multi-root), else global
+        auth_file = self._get_auth_file_path() if hasattr(self, '_get_auth_file_path') else None
         with _auth_store_lock():
-            self._adopt_store_rows(_entry_ids(read_credential_pool(self.provider)), counters=counters)
+            if auth_file is not None:
+                # Read directly from the pool's store root
+                import json
+                from hermes_cli.auth import _load_auth_store
+                store_state = _load_auth_store(auth_file)
+                pool_data = store_state.get("credential_pool", {}).get(self.provider, [])
+                self._adopt_store_rows(_entry_ids(pool_data), counters=counters)
+            else:
+                self._adopt_store_rows(_entry_ids(read_credential_pool(self.provider)), counters=counters)
             yield
 
     @contextlib.contextmanager
