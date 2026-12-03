@@ -43,7 +43,7 @@ def _run(api_error_msg, *, ec=None):
     )
     with patch("agent.turn_api_error.classify_api_error", return_value=classified), \
          patch("agent.turn_api_error.recover_before_classification", return_value=(False, "")), \
-         patch("agent.interpreter_shutdown.interpreter_shutting_down", return_value=True):
+         patch("agent.interpreter_shutdown.interpreter_shutting_down", return_value=False):
         verdict = handle_api_error(
             agent, api_error=err, _retry=retry, thinking_spinner=None,
             messages=[], api_messages=[], api_kwargs={}, system_message="",
