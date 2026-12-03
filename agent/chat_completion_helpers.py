@@ -1885,18 +1885,9 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         return True
     if not fb_provider or not fb_model:
         return True
-    from agent.fallback_cooldown import _is_entitlement_rejected
-    from hermes_cli.chat_catalog import is_known_non_chat_model
-    if strict_cooldown and is_known_non_chat_model(fb_model):
-        return True
-    if _is_entitlement_rejected(agent, fb_provider, fb_model):
-        logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
-        return True
-    if _candidate_pool_exhausted(agent, fb_provider, fb_model, strict=strict_cooldown, base_url=fb_key[2]):
-        logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
-        return True
     # ACP free-usage limit is a shared quota across all opencode-free-acp candidates.
     # When one fails, every ACP candidate is temporarily excluded until reset_at.
+    # Checked first so shared-quota exhaustion takes precedence over per-credential state.
     if fb_provider == "opencode-free-acp":
         reset_at = getattr(agent, "_acp_free_limit_reset_at", None)
         if reset_at is not None and time.time() < reset_at:
@@ -1908,6 +1899,16 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         if reset_at is not None and time.time() < reset_at:
             logger.warning("Fallback skip: %s/%s OpenRouter free-models limit active until %s", fb_provider, fb_model, reset_at)
             return True
+    from agent.fallback_cooldown import _is_entitlement_rejected
+    from hermes_cli.chat_catalog import is_known_non_chat_model
+    if strict_cooldown and is_known_non_chat_model(fb_model):
+        return True
+    if _is_entitlement_rejected(agent, fb_provider, fb_model):
+        logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
+        return True
+    if _candidate_pool_exhausted(agent, fb_provider, fb_model, strict=strict_cooldown, base_url=fb_key[2]):
+        logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
+        return True
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
