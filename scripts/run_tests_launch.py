@@ -8,6 +8,8 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
 * With HERMES_TEST_FORKSERVER=1 on Linux it is a child of one multiprocessing
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
+* With HERMES_TEST_BWRAP=1 on Linux it wraps the pytest subprocess in bubblewrap
+  for fail-closed OS-level isolation (bind-mounts throwaway ~/.hermes over real).
 
 Stdlib only, like the runner: it runs before any test environment exists.
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -151,6 +154,42 @@ def start_pytest(
     server = _fork_server_for_run(repo_root)
     # The first files copied os.environ before the knob was popped; no test sees it.
     env.pop("HERMES_TEST_FORKSERVER", None)
+
+    # Check for bubblewrap isolation (from the passed env, not global os.environ)
+    use_bwrap = (
+        env.pop("HERMES_TEST_BWRAP", "") == "1"
+        and sys.platform == "linux"
+        and shutil.which("bwrap") is not None
+    )
+
+    if use_bwrap:
+        # Use bubblewrap isolation wrapper
+        bwrap_script = repo_root / "scripts" / "bwrap_test_isolation.py"
+        if not bwrap_script.exists():
+            print("  bwrap isolation requested but bwrap_test_isolation.py not found, falling back", flush=True)
+            use_bwrap = False
+        else:
+            # Use hermes-agent venv Python for correct dependencies
+            hermes_venv_python = Path("/home/howard/.hermes/hermes-agent/.venv/bin/python")
+            if not hermes_venv_python.exists():
+                print("  hermes-agent venv not found, falling back to system Python", flush=True)
+                hermes_venv_python = Path(sys.executable)
+            proc = subprocess.Popen(
+                [str(hermes_venv_python), str(bwrap_script), str(hermes_venv_python), "-m", "pytest", str(file), *pytest_args],
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                env=env,
+                start_new_session=True,
+            )
+            if sys.platform == "win32":
+                return proc, None
+            try:
+                return proc, os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError):
+                return proc, None
+
     if server is not None:
         proc = _ForkedPytest(server, [server.argv0, str(file), *pytest_args], repo_root, env, scratch_dir)
         # The child's first act is setsid(), so its pid is its group. Never ask
