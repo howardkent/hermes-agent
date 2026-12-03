@@ -156,7 +156,7 @@ def handle_api_error(
                 agent._acp_free_limit_reset_at = float(_reset)
             except (TypeError, ValueError):
                 agent._acp_free_limit_reset_at = __import__("time").time() + 11 * 3600
-        elif "free-limit" in str(api_error).lower() or "free usage limit" in str(api_error).lower():
+        else:
             agent._acp_free_limit_reset_at = __import__("time").time() + 11 * 3600
 
     # OpenRouter free-models daily quota is shared across all :free models.
