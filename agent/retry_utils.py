@@ -78,6 +78,7 @@ _RESETS_IN_RE = re.compile(
 _RETRY_AFTER_SECONDS_RE = re.compile(r"retry\s+(?:after\s+)?(\d+(?:\.\d+)?)\s*(?:sec|secs|seconds|s\b)", re.IGNORECASE)
 # The plan usage-limit body field as it appears once stringified: ``'resets_in_seconds': 30995``.
 _RESETS_IN_SECONDS_FIELD_RE = re.compile(r"resets_in_seconds\W{1,4}(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RETRY_AFTER_MS_RE = re.compile(r"retryafterms=(\d+)", re.IGNORECASE)
 
 
 def _quota_reset_seconds(m: re.Match[str]) -> float:
@@ -98,6 +99,7 @@ RETRY_DELAY_PATTERNS = (
     (_QUOTA_RESET_DELAY_RE, _quota_reset_seconds),
     (_RETRY_AFTER_SECONDS_RE, lambda m: float(m.group(1))),
     (_RESETS_IN_SECONDS_FIELD_RE, lambda m: float(m.group(1))),
+    (_RETRY_AFTER_MS_RE, lambda m: float(m.group(1)) / 1000.0),
     (_RESETS_IN_RE, _resets_in_seconds),
 )
 

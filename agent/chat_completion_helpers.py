@@ -1895,6 +1895,19 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     if _candidate_pool_exhausted(agent, fb_provider, fb_model, strict=strict_cooldown, base_url=fb_key[2]):
         logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
         return True
+    # ACP free-usage limit is a shared quota across all opencode-free-acp candidates.
+    # When one fails, every ACP candidate is temporarily excluded until reset_at.
+    if fb_provider == "opencode-free-acp":
+        reset_at = getattr(agent, "_acp_free_limit_reset_at", None)
+        if reset_at is not None and time.time() < reset_at:
+            logger.warning("Fallback skip: %s/%s ACP free-usage limit active until %s", fb_provider, fb_model, reset_at)
+            return True
+    # OpenRouter free-models daily quota is shared across all :free models.
+    if fb_provider == "openrouter" and fb_model.endswith(":free"):
+        reset_at = getattr(agent, "_openrouter_free_limit_reset_at", None)
+        if reset_at is not None and time.time() < reset_at:
+            logger.warning("Fallback skip: %s/%s OpenRouter free-models limit active until %s", fb_provider, fb_model, reset_at)
+            return True
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
