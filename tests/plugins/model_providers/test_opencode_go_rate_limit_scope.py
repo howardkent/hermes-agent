@@ -49,3 +49,31 @@ def test_auxiliary_pool_recovery_keeps_key_on_model_throttle(monkeypatch, body, 
     monkeypatch.setattr(ac, "_evict_cached_clients", lambda provider: None)
     assert ac._recover_provider_pool("opencode-go", _go_429(body), failed_api_key="sk-mock") is benches
     assert len(pool.rotate_calls) == (1 if benches else 0)
+
+
+_GENERIC_429 = {"error": {"type": "server_error", "message": "Rate limit exceeded. Please try again later."}}
+
+
+@pytest.mark.parametrize("model", ["beam-contributor", "muse-spark-1.x-contributor"])
+def test_go_generic_429_on_contributor_lane_scopes_to_free_lane(model):
+    verdict = classify_api_error(_go_429(_GENERIC_429), provider="opencode-go", model=model)
+    assert verdict.reason == FailoverReason.billing
+    assert verdict.should_fallback is True
+    assert (verdict.error_context or {}).get("allowance_scope") == "go_free_lane"
+    # Must NOT be the paid-subscription wall scope.
+    assert (verdict.error_context or {}).get("allowance_free_exempt") is not True
+
+
+def test_go_generic_429_on_paid_model_falls_through():
+    """Generic 429 on a paid/non-free model has no known scope - fail closed to generic classifier."""
+    verdict = classify_api_error(_go_429(_GENERIC_429), provider="opencode-go", model="glm-5")
+    # Without a known scope, classifier returns generic rate_limit (fail-closed at pool level),
+    # not the free-lane billing scope.
+    assert (verdict.error_context or {}).get("allowance_scope") != "go_free_lane"
+
+
+def test_go_usage_limit_still_scopes_paid_subscription_not_free_lane():
+    verdict = classify_api_error(_go_429(_PLAN_WALL), provider="opencode-go", model="glm-5")
+    assert verdict.reason == FailoverReason.billing
+    assert (verdict.error_context or {}).get("allowance_scope") == "go_subscription_paid"
+    assert (verdict.error_context or {}).get("allowance_free_exempt") is True

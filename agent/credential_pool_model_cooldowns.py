@@ -22,12 +22,19 @@ from agent.credential_pool_timestamps import _parse_absolute_timestamp
 from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
 
 # Structural free-route detection: naming convention, not mutable entitlements.
-# ``:free`` suffix (OpenRouter-style) and ``stealth/`` prefix (opencode-go free lanes).
+# ``:free`` suffix (OpenRouter-style), ``stealth/`` prefix (opencode-go free lanes),
+# and ``-contributor`` suffix (cost-0 contributor lanes).
 def _is_structurally_free_model(model: Optional[str]) -> bool:
     if not model:
         return False
     m = str(model).strip().lower()
-    return m.endswith(":free") or m.startswith("stealth/") or "/free" in m or m.endswith("-free")
+    return (
+        m.endswith(":free")
+        or m.startswith("stealth/")
+        or "/free" in m
+        or m.endswith("-free")
+        or m.endswith("-contributor")
+    )
 
 
 # Allowance scope stored in error_context["allowance_scope"]. A scope represents one shared
@@ -102,7 +109,7 @@ def _scope_blocks_model(scope: str, model: Optional[str], *, cooldowns: Optional
             return True
         # Zen free-usage allowance: blocks structurally free Zen routes only. It is not evidence
         # that PAYG/wallet-backed routes on the same credential are exhausted.
-        if name in ("zen_free_usage", "zen_free"):
+        if name in ("zen_free_usage", "zen_free", "go_free_lane"):
             return _is_structurally_free_model(model)
         # Unknown named allowance: fail closed for non-free, allow free only if explicitly exempt.
         if free_exempt:
@@ -420,7 +427,7 @@ class CredentialPoolModelCooldownMixin:
                 "go_subscription_paid", "paid_subscription", "subscription_paid",
             }
             known_wallet_scopes = {"zen_wallet", "wallet"}
-            known_free_block_scopes = {"zen_free_usage", "zen_free"}
+            known_free_block_scopes = {"zen_free_usage", "zen_free", "go_free_lane"}
             if not model:
                 return (
                     free_exempt
