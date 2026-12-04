@@ -21,6 +21,9 @@ class _Agent:
     _openrouter_free_limit_reset_at = None
     _acp_free_limit_reset_at = None
 
+    def _recover_with_credential_pool(self, **kwargs):
+        return False, kwargs.get("has_retried_429", False)
+
     def __getattr__(self, name):
         return lambda *a, **k: None
 
@@ -40,6 +43,7 @@ def _run(api_error_msg, *, ec=None):
         provider_stale_refresh_attempted=True,
         primary_recovery_attempted=False,
         restart_with_redirected_messages=False,
+        has_retried_429=False,
     )
     with patch("agent.turn_api_error.classify_api_error", return_value=classified), \
          patch("agent.turn_api_error.recover_before_classification", return_value=(False, "")), \
