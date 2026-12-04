@@ -1509,6 +1509,12 @@ class _LoopState:
     # response arrives, so a runaway interrupt/redirect that keeps re-arming a restart flag
     # cannot refund the iteration budget forever and hold the turn lease indefinitely.
     restart_count: int = 0
+    # Fallback rebuilds are ordered route hops with their own budget: the configured fallback
+    # chain length. Decoupled from ``restart_count`` (redirect restarts) so a legitimate cascade
+    # across several providers/models is not aborted by the redirect backstop (peak-hermes #26).
+    fallback_hop_count: int = 0
+    # Fallback rebuild budget for this turn: len(agent._fallback_chain) at turn start.
+    max_fallback_restarts: int = 0
     _outer_error_count: int = 0  # outer-loop exceptions this turn (#92450), see _MAX_OUTER_LOOP_ERRORS
     truncated_tool_call_retries: int = 0
     truncated_response_parts: list[tuple[str, bool]] = field(default_factory=list)
@@ -1755,6 +1761,7 @@ def _run_conversation_turn(
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
+        max_fallback_restarts=len(getattr(agent, "_fallback_chain", None) or []),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
     if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
