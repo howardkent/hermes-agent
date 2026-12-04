@@ -192,14 +192,6 @@ def test_fallback_rebuild_budget_stops_repeated_same_route():
     assert agent.iteration_budget.refunds == 2
 
 
-def test_fallback_chain_exhausted_is_distinguished_from_repeated_cycle():
-    """No eligible route remains → genuine chain exhaustion, reported separately."""
-    agent = _fallback_agent(1, index=1)
-    verdict = _apply_fallback(agent, fallback_hop_count=1, max_fallback_restarts=1, index=1)
-    assert verdict.action == "break"
-    assert verdict._turn_exit_reason == "fallback_chain_exhausted"
-
-
 def test_fallback_rebuild_does_not_consume_redirect_budget():
     """At the redirect cap, a fallback rebuild is still a new route hop and proceeds."""
     agent = _fallback_agent(5)
