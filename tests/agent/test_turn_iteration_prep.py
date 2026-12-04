@@ -18,7 +18,7 @@ RESTART_FLAGS = ["restart_with_redirected_messages", "restart_with_rebuilt_messa
 MAX_RETRIES = 3
 
 
-def _apply(agent, flag: str | None, restart_count: int, response=None):
+def _apply(agent, flag: str | None, restart_count: int, response=None, fallback_hop_count=0):
     """Run one iteration's restart handling; ``flag=None`` with a response means the model answered."""
     _retry = TurnRetryState()
     if flag:
@@ -27,7 +27,7 @@ def _apply(agent, flag: str | None, restart_count: int, response=None):
         agent, _retry=_retry, response=response, interrupted=False, messages=[],
         conversation_history=[], user_message="hi", api_kwargs={}, current_turn_user_idx=0,
         final_response=None, retry_count=0, max_retries=MAX_RETRIES, api_call_count=1,
-        restart_count=restart_count, fallback_hop_count=0,
+        restart_count=restart_count, fallback_hop_count=fallback_hop_count,
         max_fallback_restarts=MAX_RETRIES, length_continue_retries=0,
         _preflight_compression_blocked=True, _turn_exit_reason="unknown",
     )
@@ -58,16 +58,17 @@ def test_back_to_back_restart_refunds_are_bounded(flag):
     """Re-arming the flag every iteration breaks after ``max_retries`` refunds instead of
     refunding forever (the turn ends, so the session turn lease is released)."""
     agent = _agent()
-    restart_count, verdicts = 0, []
+    restart_count, fallback_hop_count, verdicts = 0, 0, []
     while len(verdicts) < MAX_RETRIES + 5 and (not verdicts or verdicts[-1].action != "break"):
-        verdicts.append(_apply(agent, flag, restart_count))
+        verdicts.append(_apply(agent, flag, restart_count, fallback_hop_count=fallback_hop_count))
         restart_count = verdicts[-1].restart_count
+        fallback_hop_count = verdicts[-1].fallback_hop_count
     assert [v.action for v in verdicts] == ["continue"] * MAX_RETRIES + ["break"]
     assert agent.iteration_budget.refunds == MAX_RETRIES
     # The rebuilt path now has its own hop budget; it still stops after max_retries rebuilds
     # rather than the redirect counter, but names the new reason.
     expected_reason = (
-        "fallback_rebuild_limit_exceeded"
+        "fallback_chain_exhausted"
         if flag == "restart_with_rebuilt_messages"
         else "redirect_restart_limit_exceeded"
     )
