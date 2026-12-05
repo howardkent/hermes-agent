@@ -49,6 +49,24 @@ def stamp_failure(result: dict[str, Any], reason: str, retryable: bool) -> dict[
     return result
 
 
+def mark_fallback_chain_exhausted(result: dict[str, Any], agent: Any) -> dict[str, Any]:
+    """Name real last-route failure without replacing the provider's classified verdict.
+
+    A completed fallback attempt at the chain end has no further rebuild to arm; the
+    rebuild-budget guard cannot diagnose this ordinary terminal path. Do not label a
+    primary-only failure or a skipped chain as an attempted fallback exhaustion.
+    """
+    chain = getattr(agent, "_fallback_chain", None) or ()
+    if (chain and getattr(agent, "_provider_fallback_active", False)
+            and getattr(agent, "_fallback_index", 0) >= len(chain)):
+        result["turn_exit_reason"] = "fallback_chain_exhausted"
+        result["final_response"] = (
+            "Fallback chain exhausted; no eligible route remains after the last provider failed.\n\n"
+            + result["final_response"]
+        )
+    return result
+
+
 # ---- failed-turn transcript boundary ----------------------------------------------------------
 # The Hermes-authored assistant row that closes a durable turn which ended without one. A
 # transcript boundary, NOT the model's answer: no provider/model error or refusal detail is

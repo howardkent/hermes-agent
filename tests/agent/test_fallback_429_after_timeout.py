@@ -183,6 +183,12 @@ def _run_long_cascade(failure="rate_limit", *, tool_first=False, exhausted=False
                                      finish_reason="tool_calls")
             return SimpleNamespace(choices=[choice], model=agent.model, usage=None)
         if agent.model != "glm-fallback-4" or exhausted:
+            if failure == "mixed":
+                if agent.model == "glm-fallback-1":
+                    raise ConnectionError("stream aborted before completion")
+                if agent.model == "glm-fallback-2":
+                    return SimpleNamespace(choices=None, model=agent.model, usage=None)
+                raise RateLimitError()  # primary/ACP free-limit, then shared-pool 429
             if failure == "invalid_response":
                 return SimpleNamespace(choices=None, model=agent.model, usage=None)
             if failure == "stream_abort":
@@ -221,6 +227,17 @@ def test_long_fallback_cascade_attempts_healthy_last_route(failure):
     assert agent._fallback_index == 5
 
 
+def test_production_mixed_failure_sequence_reaches_healthy_route():
+    """429 -> ACP-style limit -> stream abort -> malformed -> 429 -> healthy route."""
+    result, calls, agent, _ = _run_long_cascade("mixed")
+    assert result["completed"] is True, result
+    assert result["final_response"] == "LAST_ROUTE_OK"
+    assert [model for _, model, _ in calls] == [
+        "glm-5.1", *(f"glm-fallback-{i}" for i in range(5)),
+    ]
+    assert agent._fallback_index == 5
+
+
 def test_skipped_fallback_routes_do_not_consume_rebuilds():
     result, calls, agent, _ = _run_long_cascade(skipped={0, 2})
     assert result["completed"] is True, result
@@ -230,12 +247,18 @@ def test_skipped_fallback_routes_do_not_consume_rebuilds():
     assert agent._fallback_index == 5
 
 
-def test_final_route_attempted_before_genuine_failure():
-    result, calls, agent, _ = _run_long_cascade(exhausted=True)
+@pytest.mark.parametrize("failure,reason", [
+    ("rate_limit", "rate_limit"), ("invalid_response", "invalid_response"),
+])
+def test_final_route_attempted_before_genuine_failure(failure, reason):
+    result, calls, agent, _ = _run_long_cascade(failure, exhausted=True)
     assert result["completed"] is False, result
     assert [model for _, model, _ in calls] == ["glm-5.1", *(f"glm-fallback-{i}" for i in range(5))]
     assert agent._fallback_index == 5
-    assert "rate limit" in str(result).lower(), result
+    assert result["turn_exit_reason"] == "fallback_chain_exhausted", result
+    assert result["failure_reason"] == reason, result
+    assert "Fallback chain exhausted" in result["final_response"], result
+    assert ("rate limit" if failure == "rate_limit" else "invalid") in str(result).lower(), result
 
 
 def test_tool_result_survives_rebuilt_requests_without_reexecution():
