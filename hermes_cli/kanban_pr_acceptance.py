@@ -532,9 +532,24 @@ def _no_required_receipt(repo: str, number: int, receipt: dict, sha: str, branch
             pass
 
     independent_kinds = {"independent_accept", "linked_local_accept_card",
-                        "recorded_local_acceptance"}
+                        "recorded_local_acceptance", "kanban_independent_review"}
+    basis = None
     if eid and conn is not None:
         basis = _native_acceptance_basis(conn, eid, repo, number, sha)
+        # #23: when an explicit evidence task is provided, use its
+        # Kanban-level review verdict if available. Only fall back to live
+        # GitHub basis (merged PR / independent accept review) when NO review
+        # events exist on the evidence task (i.e., it's a local evidence card,
+        # not a review task). This preserves the caller's safeguards when they
+        # explicitly link a review task.
+        if basis is None:
+            basis, has_review_events = _kanban_review_acceptance_basis(conn, eid, repo, number, sha, current=current)
+            if basis is None and not has_review_events and _current_pr(current, sha, branch):
+                # No Kanban review events found — evidence task is a local card,
+                # not a review task. Fall back to GitHub basis.
+                basis = _local_acceptance_basis(repo, number, current, sha, profile_home)
+        # If has_review_events=True but basis=None, safeguards rejected the review;
+        # do NOT fall back to GitHub basis.
     else:
         basis = _local_acceptance_basis(repo, number, current, sha, profile_home) \
             if _current_pr(current, sha, branch) else None
@@ -717,7 +732,7 @@ def _native_acceptance_basis(conn, evidence_task_id, repo, number, sha):
         return None
     kind = basis.get("kind")
     if kind not in {"independent_accept", "linked_local_accept_card",
-                    "recorded_local_acceptance"}:
+                    "recorded_local_acceptance", "kanban_independent_review"}:
         return None
     reviewer_id = basis.get("reviewer_id")
     implementer_id = basis.get("implementer_id")
@@ -743,3 +758,175 @@ def _native_acceptance_basis(conn, evidence_task_id, repo, number, sha):
     result["reviewer_family"] = reviewer_family
     result["implementer_family"] = author_family
     return result
+
+
+def _kanban_review_acceptance_basis(conn, evidence_task_id, repo, number, sha, *, current=None):
+    """Independent Kanban review verdict for the exact PR head (#23).
+
+    Scans linked Kanban tasks (via task_links in either direction) for a review
+    handoff whose reviewer != implementer and whose recorded verdict is an
+    approval at the exact PR head SHA. A subsequent changes_requested on the same
+    review task invalidates the approval. Preserves safeguards: exact-head
+    binding, reviewer != implementer, and base-stability recheck via the caller.
+
+    Returns (basis_dict | None, has_review_events: bool).
+    has_review_events=True means review events were found but all were rejected
+    by safeguards; the caller should NOT fall back to GitHub basis.
+    has_review_events=False means no review events were found; caller may fall back.
+    """
+    if not evidence_task_id or conn is None:
+        return None, False
+    expected_pr = f"https://github.com/{repo}/pull/{number}"
+
+    def _stable_int(name: str) -> int:
+        # Stable synthetic positive int for profile-name identities; preserves the
+        # reviewer!=implementer safeguard while supporting Kanban profile names.
+        return (int.from_bytes(name.encode("utf-8", "ignore")[:8].ljust(8, b"\0"), "big") % 2_000_000_000) + 1
+
+    def _row_payload(row):
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else None
+        except (ValueError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    # Resolve PR base SHA for base-stability guard (best effort; caller rechecks).
+    pr_base_sha = None
+    if isinstance(current, dict):
+        pr_base_sha = ((current.get("base") or {}).get("sha"))
+
+    linked = conn.execute(
+        "SELECT DISTINCT CASE WHEN child_id=? THEN parent_id ELSE child_id END AS other_id "
+        "FROM task_links WHERE child_id=? OR parent_id=?",
+        (evidence_task_id, evidence_task_id, evidence_task_id),
+    ).fetchall()
+    candidates = [r["other_id"] for r in linked if r["other_id"] and r["other_id"] != evidence_task_id]
+    # Also include the evidence task itself (some callers pass the review task id).
+    if evidence_task_id not in candidates:
+        candidates.append(evidence_task_id)
+
+    has_review_events = False
+    for review_task_id in candidates:
+        rows = conn.execute(
+            "SELECT kind, payload, created_at, id FROM task_events "
+            "WHERE task_id=? AND kind IN ('review_requested','changes_requested','completed','pr_acceptance') "
+            "ORDER BY created_at DESC, id DESC",
+            (review_task_id,),
+        ).fetchall()
+        if not rows:
+            continue
+        # Only count as review events if they contain review-specific data
+        # (verdict, approved, review_verdict, or pr_acceptance with classification)
+        for row in rows:
+            payload = _row_payload(row)
+            if payload is None:
+                continue
+            kind = row["kind"]
+            verdict = str(payload.get("verdict") or payload.get("review_verdict") or "").lower()
+            is_review_event = (
+                kind in {"review_requested", "changes_requested"}
+                or verdict in {"approved", "accept", "accepted", "pass"}
+                or payload.get("approved") is True
+                or (kind == "pr_acceptance" and payload.get("ok") is True
+                    and payload.get("classification") in {"no_required_checks", "ci_unavailable"})
+            )
+            if is_review_event:
+                has_review_events = True
+                break
+        if not has_review_events:
+            continue
+
+        latest_review_req = None
+        approved = False
+        approved_basis = None
+        invalidated = False
+        for row in rows:
+            payload = _row_payload(row)
+            if payload is None:
+                continue
+            kind = row["kind"]
+            basis = payload.get("acceptance_basis") if isinstance(payload.get("acceptance_basis"), dict) else {}
+            pr_url = payload.get("pr_url") or basis.get("pr_url")
+            head_sha = payload.get("head_sha") or basis.get("head_sha")
+            # Ignore records explicitly bound to a different PR/head when they declare one.
+            if pr_url is not None and pr_url != expected_pr:
+                continue
+            if head_sha is not None and head_sha != sha:
+                # A newer event for a different head on same task means stale; keep scanning older.
+                continue
+
+            if kind == "changes_requested":
+                invalidated = True
+                break
+            if kind == "review_requested" and latest_review_req is None:
+                latest_review_req = payload
+
+            verdict = str(payload.get("verdict") or payload.get("review_verdict") or "").lower()
+            is_approved = (
+                verdict in {"approved", "accept", "accepted", "pass"}
+                or payload.get("approved") is True
+                or (kind == "pr_acceptance" and payload.get("ok") is True
+                    and payload.get("classification") in {"no_required_checks", "ci_unavailable"})
+            )
+            if not is_approved:
+                continue
+
+            if latest_review_req is None:
+                rr_row = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested' "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (review_task_id,),
+                ).fetchone()
+                if rr_row:
+                    latest_review_req = _row_payload(rr_row)
+
+            reviewer = payload.get("reviewer") or basis.get("reviewer") or (latest_review_req or {}).get("reviewer")
+            implementer = payload.get("implementer") or basis.get("implementer") or (latest_review_req or {}).get("implementer")
+            if not (isinstance(reviewer, str) and reviewer.strip() and isinstance(implementer, str) and implementer.strip()):
+                continue
+            reviewer = reviewer.strip()
+            implementer = implementer.strip()
+            if reviewer == implementer:
+                continue
+
+            # Read reviewer/implementer IDs from event payload (not acceptance_basis).
+            reviewer_id = payload.get("reviewer_id") if isinstance(payload.get("reviewer_id"), int) else _stable_int(reviewer)
+            implementer_id = payload.get("implementer_id") if isinstance(payload.get("implementer_id"), int) else _stable_int(implementer)
+            if reviewer_id == implementer_id:
+                continue
+
+            policy_base_sha = payload.get("policy_base_sha") or basis.get("policy_base_sha") or pr_base_sha
+            # Exact-head evidence is required: either the event binds head_sha or
+            # the review request binds it and the approval doesn't contradict it.
+            if head_sha is None and isinstance(latest_review_req, dict):
+                head_sha = latest_review_req.get("head_sha")
+            if head_sha != sha:
+                continue
+
+            approved_basis = {
+                "kind": "kanban_independent_review",
+                "review_task_id": review_task_id,
+                "reviewer": reviewer,
+                "implementer": implementer,
+                "reviewer_id": reviewer_id,
+                "implementer_id": implementer_id,
+                "policy_base_sha": policy_base_sha if isinstance(policy_base_sha, str) and _SHA.fullmatch(policy_base_sha) else None,
+                "reviewer_family": _normalize_family(payload.get("reviewer_family") or basis.get("reviewer_family")),
+                "implementer_family": _normalize_family(payload.get("implementer_family") or basis.get("implementer_family") or payload.get("author_family")),
+                "pr_url": expected_pr,
+                "head_sha": sha,
+            }
+            approved = True
+            break
+
+        if invalidated or not approved or not isinstance(approved_basis, dict):
+            continue
+        # Require PR base to be known and stable enough for caller's recheck; if
+        # policy_base_sha is missing, use current PR base.
+        if not isinstance(approved_basis.get("policy_base_sha"), str):
+            if isinstance(pr_base_sha, str) and _SHA.fullmatch(pr_base_sha):
+                approved_basis["policy_base_sha"] = pr_base_sha
+            else:
+                continue
+        return approved_basis, True
+    return None, has_review_events
