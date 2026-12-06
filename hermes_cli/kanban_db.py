@@ -2601,6 +2601,7 @@ def complete_task(
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    worker_session_id: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2630,7 +2631,19 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
-    acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
+    from hermes_cli.kanban_pr_acceptance import _review_artifact
+    native_review = {}
+    if worker_session_id and expected_run_id is not None and _review_artifact(metadata):
+        native_review = {
+            "worker_session_id": worker_session_id,
+            "review_artifact": _review_artifact(metadata),
+            "review_verdict": metadata.get("review_verdict"),
+            "review_producer_task_id": metadata.get("review_producer_task_id"),
+        }
+    acceptance = prepare_acceptance(
+        conn, task_id, expected_run_id, metadata,
+        native_review={**native_review, "task_id": task_id, "run_id": expected_run_id} if native_review else None,
+    )
     if acceptance is False:
         return False
     with write_txn(conn):
@@ -2689,7 +2702,7 @@ def complete_task(
             event_summary = _REVIEW_APPROVED_NOTE
         _append_event(
             conn, task_id, "completed",
-            _completed_event_payload(result, event_summary, verified_cards, metadata),
+            {**_completed_event_payload(result, event_summary, verified_cards, metadata), **native_review},
             run_id=run_id,
         )
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
@@ -3219,6 +3232,7 @@ def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False, with_reason: bool = False,
+    worker_session_id: Optional[str] = None,
 ):
     """``running``/``ready`` -> ``review``; never touches block recurrence accounting.
 
@@ -3336,6 +3350,10 @@ def request_review(
             staged = _cleaned_artifact_paths(metadata)
             if staged:
                 payload["artifacts"] = staged
+            if worker_session_id and expected_run_id is not None and run_id == expected_run_id:
+                from hermes_cli.kanban_pr_acceptance import _review_artifact
+                if (artifact := _review_artifact(metadata)) is not None:
+                    payload.update(worker_session_id=worker_session_id, review_artifact=artifact)
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
     except Exception:
         if staged_copies:

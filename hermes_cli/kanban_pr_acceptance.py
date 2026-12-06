@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from urllib.parse import quote
 
@@ -164,24 +165,25 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None, *, local_ci_evidence: object = None,
                        conn=None, local_acceptance_task_id=None,
-                       local_acceptance_card=None, evidence_task_id=None) -> dict:
+                       local_acceptance_card=None, evidence_task_id=None, native_review=None) -> dict:
     return _collect_acceptance(contract, published_pr, assignee,
                               local_ci_evidence=local_ci_evidence, conn=conn,
                               local_acceptance_task_id=local_acceptance_task_id,
                               local_acceptance_card=local_acceptance_card,
-                              evidence_task_id=evidence_task_id)
+                              evidence_task_id=evidence_task_id, native_review=native_review)
 
 
 def _collect_acceptance(contract: str, published_pr: str | None, assignee: str | None,
                         *, local_ci_evidence: object = None, conn=None,
                         local_acceptance_task_id=None, local_acceptance_card=None,
-                        evidence_task_id=None) -> dict:
+                        evidence_task_id=None, native_review=None, profile_home=None, review_subject=None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures or verify infrastructure availability, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
-        profile_home = _assignee_profile_home(assignee)
+        if profile_home is None:
+            profile_home = _assignee_profile_home(assignee)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -220,11 +222,12 @@ def _collect_acceptance(contract: str, published_pr: str | None, assignee: str |
                     required.update((r["context"], r.get("integration_id"))
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+        eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
         if not required:
-            eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
-            return _no_required_receipt(repo, number, receipt, sha, branch,
-                                        local_ci_evidence, profile_home,
-                                        conn=conn, local_acceptance_task_id=eid)
+            return _governed_local_receipt(
+                repo, number, receipt, sha, branch, local_ci_evidence, profile_home,
+                conn=conn, evidence_task_id=eid, native_review=native_review, review_subject=review_subject,
+            )
         runs = _check_runs(repo, sha, "latest", profile_home)
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
@@ -259,25 +262,16 @@ def _collect_acceptance(contract: str, published_pr: str | None, assignee: str |
         if (outcomes and len(outage_candidates) == len(outcomes)
                 and not contexts.intersection(s["context"] for s in statuses)):
             outage = _unavailable_checks(repo, sha, required, outage_candidates, profile_home)
+        if outage:
+            return _governed_local_receipt(
+                repo, number, receipt, sha, branch, local_ci_evidence, profile_home,
+                conn=conn, evidence_task_id=eid, native_review=native_review, review_subject=review_subject, outage=outage,
+            )
         # Re-read after all pages: old-head successes are never transferable.
-        endpoint = f"repos/{repo}/pulls/{number}"
-        current = _api(endpoint, profile_home=profile_home)
-        basis = None
-        if outage and _current_pr(current, sha, branch):
-            basis = _local_acceptance_basis(repo, number, current, sha, profile_home)
-            if basis and basis["kind"] == "independent_accept":
-                # The review was read against this base revision; recheck before trusting it.
-                recheck = _api(endpoint, profile_home=profile_home)
-                if (recheck["base"].get("sha") != current["base"].get("sha")
-                        or not _default_base(recheck)):
-                    receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-                    return receipt
-                current = recheck
+        current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if not _current_pr(current, sha, branch):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
-        if outage:
-            return _local_receipt(receipt, outage, basis, local_ci_evidence)
         receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
@@ -469,123 +463,76 @@ def _default_base(pr: dict) -> bool:
     return base["ref"] == (base.get("repo") or {}).get("default_branch")
 
 
-def _local_acceptance_basis(repo: str, number: int, pr: dict, sha: str,
-                            profile_home: str | None) -> dict | None:
-    # A merged PR has state="closed" and either merged=true or a non-null merged_at timestamp.
-    # Check merged first (primary field), fall back to merged_at for robustness against
-    # any API response variation where merged might not be exactly boolean True.
-    if pr["state"] == "closed" and (pr.get("merged") is True or pr.get("merged_at")):
-        return {"kind": "merged"}
-    if pr["state"] != "open":
+def _reviewed_pr_base(repo: str, pr: dict, profile_home: str | None) -> str | None:
+    if pr.get("state") == "open":
+        # A PR response can lag the target branch. Bind acceptance to the
+        # canonical branch ref and re-read it after collecting the review.
+        branch = quote(pr["base"]["ref"], safe="/")
+        ref = _api(f"repos/{repo}/git/ref/heads/{branch}", profile_home=profile_home)
+        return ref.get("object", {}).get("sha")
+    if pr.get("state") != "closed" or pr.get("merged") is not True:
         return None
-    base_sha = pr["base"].get("sha")
-    author = (pr.get("user") or {}).get("id")
-    if not _default_base(pr) or not _SHA.fullmatch(base_sha or "") or not author:
+    merge_sha = pr.get("merge_commit_sha")
+    if not isinstance(merge_sha, str) or not _SHA.fullmatch(merge_sha):
         return None
-    family_policy = _trusted_family_policy(repo, base_sha, profile_home)
-    if family_policy is None:
-        return None
-    author_family = _identity_family(family_policy, user_id=author, login=_pr_author_login(pr))
-    if author_family is None:
-        return None
-    reviews = _api(f"repos/{repo}/pulls/{number}/reviews?per_page=100",
-                   paginate=True, profile_home=profile_home)
-    latest = {}
-    # GitHub returns these in chronological order; comments are not verdicts.
-    for page in reviews:
-        for review in page:
-            if review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and review.get("user"):
-                latest[review["user"]["id"]] = review
-    for reviewer, review in latest.items():
-        if (reviewer != author and review["state"] == "APPROVED" and review["commit_id"] == sha):
-            reviewer_family = _identity_family(family_policy, user_id=reviewer, login=_reviewer_login(review))
-            # Family diversity is preferred but not mandatory for acceptance.
-            # Track families for visibility; unknown or same family does not veto.
-            return {"kind": "independent_accept", "review_id": review["id"], "reviewer_id": reviewer,
-                    "implementer_id": author, "policy_base_sha": base_sha,
-                    "reviewer_family": reviewer_family, "implementer_family": author_family}
-    return None
+    # For a merged PR the current target tip can move independently. The
+    # actual merge/squash result's first parent is the base at integration.
+    commit = _api(f"repos/{repo}/commits/{merge_sha}", profile_home=profile_home)
+    parents = commit.get("parents") or []
+    return parents[0].get("sha") if commit.get("sha") == merge_sha and parents else None
 
 
-def _no_required_receipt(repo: str, number: int, receipt: dict, sha: str, branch: str,
-                         evidence: object, profile_home: str | None, *, conn=None,
-                         local_acceptance_task_id=None, local_acceptance_card=None,
-                         evidence_task_id=None) -> dict:
-    """Empty required set on a PR contract: complete only on an independent
-    exact-head ACCEPT basis plus recorded local evidence, under a distinct
-    classification — never success, never ci_unavailable. Without both, refuse
-    exactly as before (a local-only contract owns non-CI tasks)."""
-    eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
+def _governed_local_receipt(repo, number, receipt, sha, branch, evidence, profile_home, *,
+                            conn=None, evidence_task_id=None, native_review=None, review_subject=None, outage=None):
+    classification = "ci_unavailable" if outage else "no_required_checks"
     endpoint = f"repos/{repo}/pulls/{number}"
     current = _api(endpoint, profile_home=profile_home)
-    # Source evidence from the recorded receipt when the caller did not pass any.
-    if evidence is None and eid and conn is not None:
-        try:
-            row = conn.execute(
-                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
-                "ORDER BY created_at DESC, id DESC LIMIT 1", (eid,)).fetchone()
-            if row and row[0]:
-                parsed = json.loads(row[0])
-                if isinstance(parsed, dict):
-                    evidence = parsed.get("local_ci_evidence")
-        except (ValueError, TypeError, KeyError):
-            pass
-
-    independent_kinds = {"independent_accept", "linked_local_accept_card",
-                        "recorded_local_acceptance"}
-    if eid and conn is not None:
-        basis = _native_acceptance_basis(conn, eid, repo, number, sha)
-    else:
-        basis = _local_acceptance_basis(repo, number, current, sha, profile_home) \
-            if _current_pr(current, sha, branch) else None
-
-    # Base stability recheck for any independent basis.
-    if basis is not None and basis.get("kind") in independent_kinds:
-        if not _current_pr(current, sha, branch):
-            receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
-            return receipt
-        # Recorded base sha must still match the PR's current base.
-        recorded_base = basis.get("policy_base_sha")
-        if isinstance(recorded_base, str) and recorded_base != current.get("base", {}).get("sha"):
-            receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-            return receipt
-        try:
-            recheck = _api(endpoint, profile_home=profile_home)
-        except _GateAuthError as exc:
-            receipt.update(classification="auth", detail=f"GitHub refused the acceptance read ({exc}).")
-            return receipt
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
-            receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete.")
-            return receipt
-        if (recheck.get("base", {}).get("sha") != current.get("base", {}).get("sha")
-                or not _default_base(recheck)):
-            receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-            return receipt
-        current = recheck
-    if not _current_pr(current, sha, branch):
-        receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
+    if not _current_pr(current, sha, branch) or not _default_base(current):
+        receipt.update(classification="stale", detail="PR head or default target changed while collecting evidence.")
         return receipt
-    if basis is not None and _validated_no_required_evidence(evidence, sha) is not None:
-        # Preserve compatibility alias for the basis kind.
-        if isinstance(basis, dict) and basis.get("kind") in {"independent_accept"} and eid:
-            basis = dict(basis)
-            basis["kind"] = "linked_local_accept_card"
-        return _local_receipt(receipt, {}, basis, evidence, classification="no_required_checks")
-    receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-    return receipt
+    base = _reviewed_pr_base(repo, current, profile_home)
+    basis = _kanban_review_acceptance_basis(
+        conn, evidence_task_id, receipt["pr_url"], sha, base, native_review=native_review,
+    )
+    prior = _latest_local_receipt(conn, evidence_task_id)
+    external = (evidence or {}).get("external_review") if isinstance(evidence, dict) else None
+    if external is None:
+        external = prior.get("external_review")
+    if basis is None and external is not None:
+        basis = _external_review_basis(conn, evidence_task_id, repo, receipt["pr_url"], sha, base,
+                                       external, profile_home)
+    if (basis is None and external is None and not native_review
+            and not _native_review_present(conn, evidence_task_id, linked=True)
+            and not _native_review_present(conn, review_subject)):
+        basis = _github_review_basis(repo, number, current, sha, base, profile_home)
+        if basis and evidence_task_id:
+            basis["github_evidence_task_id"] = evidence_task_id
+    if basis and basis["kind"] == "operator_authorised_review":
+        receipt["external_review"] = external
+    if basis is not None:
+        recheck = _api(endpoint, profile_home=profile_home)
+        if (not _current_pr(recheck, sha, branch)
+                or not _default_base(recheck)
+                or current["state"] != recheck["state"]
+                or _reviewed_pr_base(repo, recheck, profile_home) != base):
+            receipt.update(classification="stale", detail="PR base changed while collecting review evidence.")
+            return receipt
+    if evidence is None and basis is not None and prior.get("acceptance_basis") == basis:
+        evidence = prior.get("local_ci_evidence")
+    return _local_receipt(receipt, outage or {}, basis, evidence, classification=classification)
 
 
 def _local_receipt(receipt: dict, outage: dict, basis: dict | None, evidence: object,
                    *, classification: str = "ci_unavailable") -> dict:
     if classification == "no_required_checks":
-        unbased = ("No repository-required checks are configured; a merge or independent exact-head ACCEPT "
+        unbased = ("No repository-required checks are configured; independent exact-head ACCEPT "
                    "is required, or use a local-only contract for non-CI tasks.")
         unevidenced = ("No repository-required checks are configured; complete local evidence for the exact head "
                        "is required, or use a local-only contract for non-CI tasks.")
-        accepted = ("No repository-required checks are configured; accepted on a merge or independent exact-head "
+        accepted = ("No repository-required checks are configured; accepted on independent exact-head "
                     "ACCEPT with recorded equivalent local verification, not hosted CI success.")
     else:
-        unbased = "Hosted CI did not start; a merge or independent exact-head ACCEPT is required."
+        unbased = "Hosted CI did not start; independent exact-head ACCEPT is required."
         unevidenced = "Hosted CI did not start; complete local evidence for every required check is required."
         accepted = "Hosted CI did not start; accepted with recorded equivalent local verification, not hosted CI success."
     receipt["classification"] = classification
@@ -681,65 +628,269 @@ def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
 
 
-def _native_acceptance_basis(conn, evidence_task_id, repo, number, sha):
-    """Read an explicitly referenced task's latest ``pr_acceptance`` receipt and
-    derive an independent acceptance basis from it (no task_links scan)."""
-    if not evidence_task_id:
+def _review_payload(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _review_artifact(metadata):
+    artifact = metadata.get("review_artifact") if isinstance(metadata, dict) else None
+    if not isinstance(artifact, dict):
+        return None
+    url, head, base = (artifact.get(key) for key in ("pr_url", "head_sha", "base_sha"))
+    if (not isinstance(url, str) or not _PR.fullmatch(url)
+            or any(not isinstance(sha, str) or not _SHA.fullmatch(sha) for sha in (head, base))):
+        return None
+    return {"pr_url": url, "head_sha": head, "base_sha": base}
+
+
+def _github_review_basis(repo, number, pr, sha, base_sha, profile_home):
+    if not isinstance(base_sha, str):
+        return None
+    author = (pr.get("user") or {}).get("id")
+    if not _default_base(pr) or not _SHA.fullmatch(base_sha) or not author:
+        return None
+    family_policy = _trusted_family_policy(repo, base_sha, profile_home)
+    if family_policy is None:
+        return None
+    author_family = _identity_family(family_policy, user_id=author, login=_pr_author_login(pr))
+    if author_family is None:
+        return None
+    reviews = _api(f"repos/{repo}/pulls/{number}/reviews?per_page=100",
+                   paginate=True, profile_home=profile_home)
+    latest = {}
+    # GitHub returns these in chronological order; comments are not verdicts.
+    for page in reviews:
+        for review in page:
+            if review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and review.get("user"):
+                latest[review["user"]["id"]] = review
+    for reviewer, review in latest.items():
+        if (reviewer != author and review["state"] == "APPROVED" and review["commit_id"] == sha
+                and review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}):
+            reviewer_family = _identity_family(family_policy, user_id=reviewer, login=_reviewer_login(review))
+            # Family diversity is preferred but not mandatory for acceptance.
+            # Track families for visibility; unknown or same family does not veto.
+            return {"kind": "independent_accept", "review_id": review["id"], "reviewer_id": reviewer,
+                    "implementer_id": author, "policy_base_sha": base_sha,
+                    "reviewer_family": reviewer_family, "implementer_family": author_family}
+    return None
+
+
+_REVIEW_INVALIDATORS = ("changes_requested", "review_reopened", "reopened", "descendant_invalidated", "archived", "status")
+
+
+def _latest_local_receipt(conn, task_id):
+    if conn is None or not task_id:
+        return {}
+    event = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return _review_payload(event["payload"]) if event else {}
+
+
+def _review_history(conn, task_id):
+    return conn.execute(
+        "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind IN "
+        "('review_requested','changes_requested','review_reopened','reopened','descendant_invalidated',"
+        "'archived','status','claimed','completed') ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+
+
+def _native_review_present(conn, task_id, *, linked=False):
+    if conn is None or not task_id:
+        return False
+    task = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if task is None or task["status"] == "archived" or (linked and task["status"] != "done"):
+        return True
+    return any(
+        event["kind"] in (*_REVIEW_INVALIDATORS, "review_requested")
+        or _review_payload(event["payload"]).get("review_verdict") is not None
+        or (event["kind"] == "claimed" and _review_payload(event["payload"]).get("source_status") == "review")
+        for event in _review_history(conn, task_id)
+    )
+
+
+def _run(conn, task_id, run_id):
+    return conn.execute(
+        "SELECT profile,outcome FROM task_runs WHERE task_id=? AND id=?", (task_id, run_id),
+    ).fetchone()
+
+
+def _session_provenance(conn, task_id, run_id, profile, session):
+    if not isinstance(session, str) or not session.strip():
         return None
     row = conn.execute(
-        "SELECT id, status, completion_contract FROM tasks WHERE id=?", (evidence_task_id,)
+        "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
+        "ORDER BY id DESC LIMIT 1", (task_id, run_id),
     ).fetchone()
-    if row is None or row["status"] != "done":
+    if row is None:
+        # Legacy worker paths have no owner receipt. The native tool still
+        # stamped the dispatcher-owned run's session outside model metadata.
+        return session
+    admitted = _review_payload(row["payload"]).get("session_id")
+    if not isinstance(admitted, str) or not admitted:
         return None
-    ev = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
-        "ORDER BY created_at DESC, id DESC LIMIT 1", (evidence_task_id,)
-    ).fetchone()
-    if not ev or not ev[0]:
+    if admitted == session:
+        return admitted
+    from persistence_assembly import open_persistence_reader
+    try:
+        with open_persistence_reader(profile, patience_s=1) as state:
+            chain = state.lineage.chain(admitted)
+            return admitted if session in chain else None
+    except Exception:
+        # Missing, inaccessible or incompatible lineage cannot prove rotation.
+        return None
+
+
+def _producer_binding(conn, task_id, event, artifact):
+    if event is None or not event["run_id"] or event["kind"] not in {"review_requested", "completed"}:
+        return None
+    payload = _review_payload(event["payload"])
+    run = _run(conn, task_id, event["run_id"])
+    if (payload.get("review_artifact") != artifact or run is None or not run["profile"]
+            or run["outcome"] != event["kind"]):
+        return None
+    session = _session_provenance(conn, task_id, event["run_id"], run["profile"], payload.get("worker_session_id"))
+    return (run["profile"], session, event["id"]) if session else None
+
+
+def _latest_producer(conn, producer_id, artifact):
+    task = conn.execute("SELECT status FROM tasks WHERE id=?", (producer_id,)).fetchone()
+    if not task or task["status"] not in {"review", "done", "running"}:
+        return None
+    events = _review_history(conn, producer_id)
+    # A review claim may be running on the producer's card. A newer
+    # invalidation or producer handoff always cuts off older source evidence.
+    for event in events:
+        if event["kind"] == "claimed" and _review_payload(event["payload"]).get("source_status") != "review":
+            return None
+        if event["kind"] in (*_REVIEW_INVALIDATORS, "review_requested", "completed"):
+            return _producer_binding(conn, producer_id, event, artifact)
+    return None
+
+
+def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *, native_review=None):
+    selected = evidence_task_id or (native_review or {}).get("task_id")
+    if conn is None or not selected or not isinstance(base, str) or not _SHA.fullmatch(base):
+        return None
+    artifact = {"pr_url": url, "head_sha": head, "base_sha": base}
+    current = native_review if (native_review or {}).get("task_id") == selected else None
+    task = conn.execute("SELECT status, current_run_id FROM tasks WHERE id=?", (selected,)).fetchone()
+    if task is None or task["status"] != ("running" if current else "done"):
+        return None
+    events = _review_history(conn, selected)
+    if not events:
+        return None
+    completed = current is None
+    if completed:
+        last, *events = events
+        if last["kind"] != "completed":
+            return None
+        current = {**_review_payload(last["payload"]), "run_id": last["run_id"]}
+    run_id = current.get("run_id")
+    if (current.get("review_verdict") != "ACCEPT" or current.get("review_artifact") != artifact
+            or not run_id or (not completed and task["current_run_id"] != run_id) or not events):
+        return None
+    claim = events[0]
+    reviewer = _run(conn, selected, run_id)
+    # The normal PEAK reviewer identity is a native, admitted reviewer-role
+    # run. Independent operator-authorised sessions use the signed path below.
+    if (claim["kind"] != "claimed" or claim["run_id"] != run_id or reviewer is None
+            or reviewer["profile"] != "reviewer"
+            or reviewer["outcome"] != ("completed" if completed else None)):
+        return None
+    reviewer_session = _session_provenance(
+        conn, selected, run_id, reviewer["profile"], current.get("worker_session_id"),
+    )
+    if not reviewer_session:
+        return None
+    boundary = next(
+        (event for event in events[1:] if event["kind"] in
+         (*_REVIEW_INVALIDATORS, "review_requested", "completed")), None,
+    )
+    lane = _review_payload(claim["payload"]).get("source_status", "ready")
+    producer_id = current.get("review_producer_task_id")
+    if lane == "review":
+        if (boundary is None or boundary["kind"] != "review_requested"
+                or _review_payload(boundary["payload"]).get("reviewer") != reviewer["profile"]):
+            return None
+        producer_id = selected
+        producer = _producer_binding(conn, selected, boundary, artifact)
+    elif lane == "ready" and isinstance(producer_id, str) and producer_id != selected:
+        producer = _latest_producer(conn, producer_id, artifact)
+    else:
+        return None
+    if (producer is None or producer[0] == reviewer["profile"] or producer[1] == reviewer_session
+            or producer[2] >= claim["id"]
+            or (lane == "ready" and boundary is not None and producer[2] <= boundary["id"])):
+        return None
+    return {
+        "kind": "kanban_independent_review", "review_task_id": selected,
+        "producer_task_id": producer_id, "request_event_id": producer[2], "review_run_id": run_id,
+        "implementer_session_id": producer[1], "reviewer_session_id": reviewer_session,
+        "pr_url": url, "head_sha": head, "policy_base_sha": base,
+    }
+
+
+def _external_context_current(conn, task_id, basis):
+    if conn is None or not task_id:
+        return False
+    task = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if task is None or task["status"] != "done":
+        return False
+    events = _review_history(conn, task_id)
+    if not events or events[0]["kind"] != "completed" or events[0]["id"] != basis["review_card_event_id"]:
+        return False
+    producer = _latest_producer(conn, basis["producer_task_id"], {
+        "pr_url": basis["pr_url"], "head_sha": basis["head_sha"], "base_sha": basis["policy_base_sha"],
+    })
+    return bool(producer and producer[1:] == (basis["implementer_session_id"], basis["request_event_id"])
+                and producer[1] != basis["reviewer_session_id"])
+
+
+def _external_review_basis(conn, task_id, repo, url, head, base, external, profile_home):
+    if not task_id or not isinstance(external, dict) or not isinstance(base, str):
+        return None
+    packet, signature = external.get("packet"), external.get("signature")
+    if not isinstance(packet, dict) or not isinstance(signature, str) or len(signature) > 8192:
+        return None
+    if (packet.get("review_verdict") != "ACCEPT" or packet.get("review_task_id") != task_id
+            or packet.get("review_artifact") != {"pr_url": url, "head_sha": head, "base_sha": base}
+            or any(not isinstance(packet.get(key), str) or not packet[key].strip() for key in
+                   ("producer_task_id", "implementer_session_id", "reviewer_session_id", "reviewer_client"))
+            or packet["producer_task_id"] == task_id
+            or type(packet.get("review_card_event_id")) is not int
+            or type(packet.get("request_event_id")) is not int):
+        return None
+    basis = {
+        "kind": "operator_authorised_review", "review_task_id": task_id,
+        "pr_url": url, "head_sha": head, "policy_base_sha": base,
+        **{key: packet[key] for key in ("producer_task_id", "implementer_session_id", "reviewer_session_id",
+                                       "reviewer_client", "review_card_event_id", "request_event_id")},
+    }
+    if not _external_context_current(conn, task_id, basis):
         return None
     try:
-        payload = json.loads(ev[0])
-    except (ValueError, TypeError):
+        policy = _api(f"repos/{repo}/contents/.github/peak-review-allowed-signers?ref={quote(base, safe='')}",
+                      profile_home=profile_home)
+        signers = base64.b64decode(policy["content"])
+        if policy.get("encoding") != "base64" or not signers or len(signers) > 65536:
+            return None
+        payload = json.dumps(packet, sort_keys=True, separators=(",", ":")).encode()
+        with TemporaryDirectory(prefix="hermes-review-") as tmp:
+            allowed, signed = Path(tmp) / "allowed_signers", Path(tmp) / "signature"
+            allowed.write_bytes(signers)
+            signed.write_text(signature, encoding="utf-8")
+            result = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", "peak-operator",
+                 "-n", "peak-independent-review", "-s", str(signed)],
+                input=payload, capture_output=True, timeout=5,
+            )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, _GateAuthError):
         return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("ok") is not True:
-        return None
-    if payload.get("classification") != "no_required_checks":
-        return None
-    expected_pr = f"https://github.com/{repo}/pull/{number}"
-    if payload.get("pr_url") != expected_pr:
-        return None
-    if payload.get("head_sha") != sha:
-        return None
-    basis = payload.get("acceptance_basis")
-    if not isinstance(basis, dict):
-        return None
-    kind = basis.get("kind")
-    if kind not in {"independent_accept", "linked_local_accept_card",
-                    "recorded_local_acceptance"}:
-        return None
-    reviewer_id = basis.get("reviewer_id")
-    implementer_id = basis.get("implementer_id")
-    if type(reviewer_id) is not int or type(implementer_id) is not int:
-        return None
-    if reviewer_id == implementer_id:
-        return None
-    base_sha = basis.get("policy_base_sha")
-    if not (isinstance(base_sha, str) and _SHA.fullmatch(base_sha)):
-        return None
-    # Family diversity is preferred but not mandatory for acceptance.
-    # Track families for visibility; unknown or same family does not veto.
-    reviewer_family = _normalize_family(basis.get("reviewer_family"))
-    author_family = _normalize_family(basis.get("author_family", basis.get("implementer_family")))
-    evidence = payload.get("local_ci_evidence")
-    if _validated_no_required_evidence(evidence, sha) is None:
-        return None
-    result = dict(basis)
-    result["kind"] = "linked_local_accept_card"
-    result["reviewer_id"] = reviewer_id
-    result["implementer_id"] = implementer_id
-    result["policy_base_sha"] = base_sha
-    result["reviewer_family"] = reviewer_family
-    result["implementer_family"] = author_family
-    return result
+    return basis if result.returncode == 0 else None
