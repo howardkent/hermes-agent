@@ -319,6 +319,9 @@ _SPECS = [
     ], help="Record governed local acceptance evidence on a task"),
     _cmd("edit", [
         _TASK_ID,
+        _arg("--existing-pr", metavar="PR_URL", help="Authorise an exact existing PR for this assigned card"),
+        _arg("--existing-pr-operation", choices=["qualification", "review", "deployment", "documentation", "reconciliation"],
+             help="Operator-authorised operation for --existing-pr"),
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),

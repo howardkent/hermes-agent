@@ -1000,6 +1000,25 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    existing_pr = getattr(args, "existing_pr", None)
+    operation = getattr(args, "existing_pr_operation", None)
+    if existing_pr is not None or operation is not None:
+        if not existing_pr or not operation or any(
+            value is not None for value in (title, body, priority, result, summary, raw_metadata)
+        ):
+            return _err("kanban edit: use --existing-pr and --existing-pr-operation together, separately from field edits", 2)
+        if any(os.environ.get(key) for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID")):
+            return _err("kanban edit: existing-PR authorization requires the operator CLI outside a worker session", 2)
+        from hermes_cli.kanban_db_respawn_guard import authorize_existing_pr
+        try:
+            with kbc.connect_closing() as conn:
+                ok = authorize_existing_pr(conn, args.task_id, existing_pr, operation)
+        except ValueError as exc:
+            return _err(f"kanban edit: {exc}", 2)
+        return _ok_or_err(
+            ok, "card must be unclaimed and assigned to the eligible role for this operation",
+            f"Authorized existing-PR {operation} on {args.task_id}",
+        )
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
     if all(value is None for value in (title, body, priority, result)):

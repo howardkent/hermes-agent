@@ -45,6 +45,74 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 )
 
 
+_EXISTING_PR_OPERATIONS = {
+    "qualification": frozenset({"tester"}),
+    "review": frozenset({"reviewer"}),
+    "deployment": frozenset({"deployment"}),
+    "documentation": frozenset({"documentation"}),
+    "reconciliation": frozenset({"deployment", "documentation"}),
+}
+_EXISTING_PR_AUTH_EVENT = "existing_pr_authorized"
+_EXEMPTION_INVALIDATORS = (
+    "assigned", "archived", "status", "descendant_invalidated", "review_reopened", "changes_requested",
+)
+
+
+def authorize_existing_pr(conn, task_id: str, pr_url: str, operation: str) -> bool:
+    """Record the operator's exact-PR scope without altering task state or handoff history."""
+    from hermes_cli.kanban_pr_acceptance import _PR
+
+    if not isinstance(pr_url, str) or not _PR.fullmatch(pr_url) or operation not in _EXISTING_PR_OPERATIONS:
+        raise ValueError("Specify an exact GitHub pull request URL and a supported existing-PR operation.")
+    with _kb.write_txn(conn):
+        task = conn.execute(
+            "SELECT assignee,status,claim_lock FROM tasks WHERE id=?", (task_id,),
+        ).fetchone()
+        if (task is None or task["status"] not in {"ready", "review"} or task["claim_lock"] is not None
+                or task["assignee"] not in _EXISTING_PR_OPERATIONS[operation]):
+            return False
+        _kb._append_event(conn, task_id, _EXISTING_PR_AUTH_EVENT, {
+            "pr_url": pr_url, "operation": operation, "assignee": task["assignee"],
+        })
+    return True
+
+
+def _authorized_existing_pr_comment(conn, task_id: str, task, comments) -> bool:
+    if task["status"] not in {"ready", "review"} or task["claim_lock"] is not None:
+        return False
+    placeholders = ",".join("?" for _ in _EXEMPTION_INVALIDATORS)
+    event = conn.execute(
+        f"SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN (?,{placeholders}) "
+        "ORDER BY id DESC LIMIT 1", (task_id, _EXISTING_PR_AUTH_EVENT, *_EXEMPTION_INVALIDATORS),
+    ).fetchone()
+    if event is None or event["kind"] != _EXISTING_PR_AUTH_EVENT:
+        return False
+    grant = _kb._json_dict(event["payload"])
+    operation = grant.get("operation")
+    if (not isinstance(operation, str) or grant.get("assignee") != task["assignee"]
+            or task["assignee"] not in _EXISTING_PR_OPERATIONS.get(operation, ())):
+        return False
+    target = grant.get("pr_url")
+    if not isinstance(target, str):
+        return False
+    # Every recent citation must be the authorised PR. Do not reinterpret
+    # an invalid or mixed URL as permission to work on just one of them.
+    for _, body in comments:
+        for match in _RESPAWN_GUARD_PR_URL_RE.finditer(body):
+            if match.group(0).lower() != target.lower():
+                return False
+            if re.match(r"[A-Za-z0-9_-]", body[match.end():]):
+                return False
+    for run in conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id=? AND metadata IS NOT NULL", (task_id,),
+    ):
+        metadata = _kb._json_dict(run["metadata"])
+        if any(isinstance(url, str) and url.lower() == target.lower()
+               for url in (metadata.get(key) for key in ("published_pr", "pr_url", "pr", "pull_request"))):
+            return False
+    return True
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -70,7 +138,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error,status,assignee,claim_lock FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -148,16 +216,17 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
+    pr_comments = [(t, body) for t, c in _rows_since(
+        conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW, cols=", body", unreadable=now,
+    ) if _RESPAWN_GUARD_PR_URL_RE.search(body := _kb._lossy_text(c["body"]) or "")]
+    if pr_comments:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
+                conn, "task_events", task_id, max(t for t, _ in pr_comments),
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
-        return "active_pr"
+        if not _authorized_existing_pr_comment(conn, task_id, row, pr_comments):
+            return "active_pr"
 
     return None
 

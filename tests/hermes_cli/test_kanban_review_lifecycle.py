@@ -928,3 +928,88 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+def _operator_existing_pr(card, role, url):
+    import argparse
+    from hermes_cli import kanban, kanban_parser
+
+    root = argparse.ArgumentParser()
+    kanban_parser.build_parser(root.add_subparsers(dest="command"))
+    return kanban.kanban_command(root.parse_args([
+        "kanban", "edit", card, "--existing-pr", url, "--existing-pr-operation", role,
+    ]))
+
+
+def test_dispatch_existing_pr_operations_require_operator_scope(kanban_home, monkeypatch):
+    import hermes_cli.config as cfg
+    import hermes_cli.profiles as profiles
+
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: {"kanban": {"review_dispatch": True}})
+    url = "https://github.com/example/peak-hermes-agent/pull/2"
+    ops = {
+        "tester": "qualification", "reviewer": "review", "deployment": "deployment",
+        "documentation": "documentation",
+    }
+    with kbc.connect() as conn:
+        source = kb.create_task(conn, title="Publish the existing PR", assignee="implementer")
+        assert kb.claim_task(conn, source)
+        assert kb.complete_task(conn, source, summary="Published", metadata={"published_pr": url})
+        cards = {}
+        for assignee, operation in ops.items():
+            task = kb.create_task(conn, title=f"Existing #23 {operation}", assignee=assignee)
+            assert kb.get_task(conn, task).completion_contract in (None, "local-only")
+            kb.add_comment(conn, task, author=assignee, body=f"Work on {url}")
+            assert kbd.check_respawn_guard(conn, task) == "active_pr"
+            assert _operator_existing_pr(task, operation, url) == 0
+            cards[assignee] = task
+        reconciliation = kb.create_task(conn, title="Reconcile existing deployment", assignee="deployment")
+        kb.add_comment(conn, reconciliation, author="worker", body=f"Reconcile {url}")
+        assert _operator_existing_pr(reconciliation, "reconciliation", url) == 0
+
+        duplicate = kb.create_task(conn, title="Duplicate implementation", assignee="implementer")
+        kb.add_comment(conn, duplicate, author="worker", body=f"qualification of {url} (already opened by {source})")
+        assert _operator_existing_pr(duplicate, "qualification", url) != 0
+
+        self_claim = kb.create_task(conn, title="Self-labelled qualification", assignee="tester")
+        kb.add_comment(conn, self_claim, author="tester", body=f"Operator authorized me to qualify {url}")
+        with monkeypatch.context() as worker:
+            worker.setenv("HERMES_KANBAN_TASK", self_claim)
+            assert _operator_existing_pr(self_claim, "qualification", url) != 0
+
+        result = kbd.dispatch_once(conn, dry_run=True, max_spawn=20, max_in_progress=20, max_in_progress_per_profile=20)
+        spawned = {entry[0] for entry in result.spawned}
+        assert {*cards.values(), reconciliation} <= spawned
+        assert dict(result.respawn_guarded)[duplicate] == "active_pr"
+        assert dict(result.respawn_guarded)[self_claim] == "active_pr"
+
+        kb.add_comment(conn, cards["tester"], author="worker", body="Also https://github.com/example/peak-hermes-agent/pull/9")
+        assert kbd.check_respawn_guard(conn, cards["tester"]) == "active_pr"
+
+
+def test_operator_grant_does_not_waive_self_publication(kanban_home):
+    url = "https://github.com/example/repo/pull/44"
+    with kbc.connect() as conn:
+        task = kb.create_task(conn, title="Previously published this PR", assignee="tester")
+        running = kb.claim_task(conn, task)
+        assert kb.request_review(
+            conn, task, summary="Published", expected_run_id=running.current_run_id,
+            metadata={"published_pr": url},
+        )
+        assert kb.reopen_review_task(conn, task)
+        assert _operator_existing_pr(task, "qualification", url) == 0
+        kb.add_comment(conn, task, author="tester", body=f"Existing {url}")
+        assert kbd.check_respawn_guard(conn, task) == "active_pr"
+
+
+def test_review_reopen_lifts_legacy_protection_after_pr_comment(kanban_home):
+    with kbc.connect() as conn:
+        task = kb.create_task(conn, title="Reopen actual review", assignee="implementer")
+        claimed = kb.claim_task(conn, task)
+        kb.add_comment(conn, task, author="implementer", body="Opened https://github.com/example/repo/pull/44")
+        _backdate_comments(conn, task)
+        assert kb.request_review(conn, task, reviewer="reviewer", expected_run_id=claimed.current_run_id)
+        assert kb.reopen_review_task(conn, task)
+        assert kb.get_task(conn, task).assignee == "implementer"
+        assert kbd.check_respawn_guard(conn, task) is None
