@@ -988,19 +988,20 @@ def test_dispatch_existing_pr_operations_require_operator_scope(kanban_home, mon
         assert kbd.check_respawn_guard(conn, cards["tester"]) == "active_pr"
 
 
-def test_operator_grant_does_not_waive_self_publication(kanban_home):
+@pytest.mark.parametrize("artifact_field, expected_guard", [("published_pr", "active_pr"), ("pr_url", None)])
+def test_operator_grant_distinguishes_publication_from_artifact_reference(kanban_home, artifact_field, expected_guard):
     url = "https://github.com/example/repo/pull/44"
     with kbc.connect() as conn:
         task = kb.create_task(conn, title="Previously published this PR", assignee="tester")
         running = kb.claim_task(conn, task)
         assert kb.request_review(
             conn, task, summary="Published", expected_run_id=running.current_run_id,
-            metadata={"published_pr": url},
+            metadata={artifact_field: url},
         )
         assert kb.reopen_review_task(conn, task)
         assert _operator_existing_pr(task, "qualification", url) == 0
         kb.add_comment(conn, task, author="tester", body=f"Existing {url}")
-        assert kbd.check_respawn_guard(conn, task) == "active_pr"
+        assert kbd.check_respawn_guard(conn, task) == expected_guard
 
 
 def test_review_reopen_lifts_legacy_protection_after_pr_comment(kanban_home):

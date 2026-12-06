@@ -106,9 +106,8 @@ def _authorized_existing_pr_comment(conn, task_id: str, task, comments) -> bool:
     for run in conn.execute(
         "SELECT metadata FROM task_runs WHERE task_id=? AND metadata IS NOT NULL", (task_id,),
     ):
-        metadata = _kb._json_dict(run["metadata"])
-        if any(isinstance(url, str) and url.lower() == target.lower()
-               for url in (metadata.get(key) for key in ("published_pr", "pr_url", "pr", "pull_request"))):
+        published = _kb._json_dict(run["metadata"]).get("published_pr")
+        if isinstance(published, str) and published.lower() == target.lower():
             return False
     return True
 
