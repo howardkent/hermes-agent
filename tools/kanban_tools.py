@@ -102,6 +102,16 @@ def _check_kanban_orchestrator_mode() -> bool:
     return _visible(to_env_worker=False)
 
 
+@no_cache_check_fn
+def _check_kanban_existing_pr_mode() -> bool:
+    """Advertise the authorization only in the contexts where it can execute."""
+    return (
+        not (os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_KANBAN_RUN_ID"))
+        and not _delegation_ctx("is_delegated_child_process_context", False)
+        and _check_kanban_orchestrator_mode()
+    )
+
+
 # --- Shared helpers: validation failures raise _Reject; _kanban_handler renders it ---
 
 # Worker tools that terminate or transition a run's ownership. An unbound worker
@@ -1316,7 +1326,7 @@ def _handle_link(args: dict, **kw) -> str:
 def _handle_authorize_existing_pr(args: dict, **kw) -> str:
     _reject_delegated_child_mutation("kanban_authorize_existing_pr")
     _require_orchestrator_tool("kanban_authorize_existing_pr")
-    _check(not os.environ.get("HERMES_KANBAN_RUN_ID") and _check_kanban_orchestrator_mode(),
+    _check(_check_kanban_existing_pr_mode(),
            "kanban_authorize_existing_pr is reserved for Kanban orchestrators outside worker runs")
     task_id = _require_text(args, "task_id")
     pr_url = _require_text(args, "pr_url")
@@ -1331,7 +1341,11 @@ def _handle_authorize_existing_pr(args: dict, **kw) -> str:
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
-_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_authorize_existing_pr"})
+_ORCHESTRATOR_GATES = {
+    "kanban_list": _check_kanban_orchestrator_mode,
+    "kanban_unblock": _check_kanban_orchestrator_mode,
+    "kanban_authorize_existing_pr": _check_kanban_existing_pr_mode,
+}
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
@@ -1351,7 +1365,7 @@ _TOOLS = (
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
 for _name, _sch, _handler, _emoji in _TOOLS:
-    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    _gate = _ORCHESTRATOR_GATES.get(_name, _check_kanban_mode)
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler

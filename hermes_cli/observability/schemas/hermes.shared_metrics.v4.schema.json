@@ -4734,6 +4734,7 @@
                 "kanban_attach",
                 "kanban_attach_url",
                 "kanban_attachments",
+                "kanban_authorize_existing_pr",
                 "kanban_block",
                 "kanban_comment",
                 "kanban_complete",

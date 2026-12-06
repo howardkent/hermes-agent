@@ -560,9 +560,9 @@ KANBAN_LINK_SCHEMA = _schema(
 
 KANBAN_AUTHORIZE_EXISTING_PR_SCHEMA = _schema(
     "kanban_authorize_existing_pr",
-    "Orchestrator-only. Bind an assigned, unclaimed todo, ready or review card to "
-    "an exact existing GitHub PR and SDLC operation. Todo cards retain their dependency gates. "
-    "Use for downstream work on a published PR.",
+    "Bind an existing GitHub PR and operation to a downstream Kanban card. "
+    "Orchestrator-only. Specify an exact PR URL and an assigned, unclaimed todo, ready or review card. "
+    "Todo cards retain their dependency gates.",
     {
         "task_id": {"type": "string", "description": "ID of the downstream card."},
         "pr_url": {"type": "string", "description": "Exact https://github.com/OWNER/REPO/pull/NUMBER URL."},

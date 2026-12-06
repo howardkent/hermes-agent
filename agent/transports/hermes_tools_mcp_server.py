@@ -70,8 +70,8 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "kanban_complete", "kanban_block", "kanban_schedule", "kanban_request_review",
     "kanban_request_changes", "kanban_comment",
     "kanban_heartbeat", "kanban_show", "kanban_list",
-    # Orchestrator-only (the kanban tool gates them on HERMES_KANBAN_TASK unset).
     "kanban_create", "kanban_unblock", "kanban_link",
+    "kanban_authorize_existing_pr",
 )
 
 
@@ -85,6 +85,7 @@ def _build_server() -> Any:
 
     from tools.schemas import get_tool_definitions
     from tools.calls import handle_function_call
+    from tools.kanban_tools import _check_kanban_existing_pr_mode
 
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,
@@ -103,6 +104,19 @@ def _build_server() -> Any:
         for td in (get_tool_definitions(quiet_mode=True) or [])
         if isinstance(td, dict) and td.get("type") == "function"
     }
+    # This stdio process has no turn's platform selection. Check the same
+    # saved opt-in and caller context as the native handler before retrieving
+    # its schema, including when Kanban is enabled by a platform setting.
+    authorize_pr = "kanban_authorize_existing_pr"
+    all_defs.pop(authorize_pr, None)
+    if _check_kanban_existing_pr_mode():
+        for definition in get_tool_definitions(
+            ["kanban"], quiet_mode=True, skip_tool_search_assembly=True,
+        ):
+            spec = definition.get("function", {})
+            if spec.get("name") == authorize_pr:
+                all_defs[authorize_pr] = spec
+                break
 
     def _make_handler(tool_name: str, schema: dict | None, description: str):
         # The SDK derives the input schema from the callable's signature, so synthesize it from the JSON Schema.

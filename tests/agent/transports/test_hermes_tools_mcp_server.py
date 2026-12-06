@@ -1,14 +1,14 @@
-"""Tests for the hermes-tools-as-MCP server module surface.
-
-We don't run a live MCP session in unit tests — that requires the codex
-subprocess + client + an event loop. These tests pin the static
-contract: the module imports, the EXPOSED_TOOLS list is sane, and the
-build helper assembles a server when the SDK is present.
-"""
+"""Tests for the hermes-tools MCP schema and local stdio transport."""
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
+import sys
+from pathlib import Path
+
+import pytest
 
 from agent.transports.hermes_tools_mcp_server import (
     _signature_from_schema,
@@ -160,6 +160,63 @@ class TestModuleSurface:
         from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS
         missing = set(EXPOSED_TOOLS) - set(tool_schemas.get_all_tool_names())
         assert not missing, f"EXPOSED_TOOLS names no core tool registers: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("caller, worker_env", [
+    ("coordinator", {}),
+    ("worker", {"HERMES_KANBAN_TASK": "t_worker", "HERMES_KANBAN_RUN_ID": "8"}),
+    ("run_only", {"HERMES_KANBAN_RUN_ID": "8"}),
+    ("delegated_child", {"HERMES_DELEGATED_CHILD_CONTEXT": "1"}),
+    ("not_opted_in", {}),
+])
+def test_existing_pr_authorization_over_stdio(tmp_path, monkeypatch, caller, worker_env):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    if caller != "not_opted_in":
+        (home / "config.yaml").write_text("platform_toolsets:\n  cli: [kanban]\n")
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        parent = kb.create_task(conn, title="Not yet published", assignee="implementer")
+        card = kb.create_task(conn, title="Qualify existing PR", assignee="tester", parents=[parent])
+
+    server = StdioServerParameters(
+        command=sys.executable, args=["-P", "-m", "agent.transports.hermes_tools_mcp_server"],
+        env={
+            "HERMES_HOME": str(home), "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+            "HERMES_SESSION_ID": "test-session", **worker_env,
+        },
+    )
+    name = "kanban_authorize_existing_pr"
+    args = {"task_id": card, "pr_url": "https://github.com/example/repo/pull/42", "operation": "qualification"}
+
+    async def exercise_transport():
+        async with stdio_client(server) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                if caller != "coordinator":
+                    assert name not in tools
+                    assert (await session.call_tool(name, args)).is_error
+                    return
+                schema = tools[name].input_schema
+                assert set(schema["required"]) == {"task_id", "pr_url", "operation"}
+                assert "qualification" in schema["properties"]["operation"]["enum"]
+                refused = await session.call_tool(name, {**args, "operation": "review"})
+                assert "eligible role" in json.loads(refused.content[0].text)["error"]
+                result = await session.call_tool(name, args)
+                assert not result.is_error
+                assert json.loads(result.content[0].text) == {"ok": True, **args}
+
+    asyncio.run(asyncio.wait_for(exercise_transport(), timeout=45))
+    with kbc.connect_closing() as conn:
+        events = [event for event in kb.list_events(conn, card) if event.kind == "existing_pr_authorized"]
+        assert len(events) == (1 if caller == "coordinator" else 0)
+        assert kb.get_task(conn, card).status == "todo"
 
 
 class TestMain:
