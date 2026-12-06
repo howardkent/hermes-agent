@@ -1007,8 +1007,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             value is not None for value in (title, body, priority, result, summary, raw_metadata)
         ):
             return _err("kanban edit: use --existing-pr and --existing-pr-operation together, separately from field edits", 2)
-        if any(os.environ.get(key) for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID")):
-            return _err("kanban edit: existing-PR authorization requires the operator CLI outside a worker session", 2)
+        from agent.delegation_context import is_delegated_child_process_context
+
+        if (os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_KANBAN_RUN_ID")
+                or is_delegated_child_process_context()):
+            return _err("kanban edit: existing-PR authorization is reserved for orchestrators outside worker and delegated-child runs", 2)
         from hermes_cli.kanban_db_respawn_guard import authorize_existing_pr
         try:
             with kbc.connect_closing() as conn:
@@ -1016,7 +1019,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         except ValueError as exc:
             return _err(f"kanban edit: {exc}", 2)
         return _ok_or_err(
-            ok, "card must be unclaimed and assigned to the eligible role for this operation",
+            ok, "card must be unclaimed in todo, ready or review and assigned to the eligible role",
             f"Authorized existing-PR {operation} on {args.task_id}",
         )
     if result is None and (summary is not None or raw_metadata is not None):

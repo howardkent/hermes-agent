@@ -23,7 +23,8 @@ from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
-    KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
+    KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_AUTHORIZE_EXISTING_PR_SCHEMA,
+    KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
     KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
@@ -97,7 +98,7 @@ def _check_kanban_mode() -> bool:
 
 @no_cache_check_fn
 def _check_kanban_orchestrator_mode() -> bool:
-    """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
+    """Board-routing tools: hidden from task workers."""
     return _visible(to_env_worker=False)
 
 
@@ -1311,10 +1312,26 @@ def _handle_link(args: dict, **kw) -> str:
                    **({"gated_by": parent_id} if gated else {}))
 
 
+@_kanban_handler("kanban_authorize_existing_pr")
+def _handle_authorize_existing_pr(args: dict, **kw) -> str:
+    _reject_delegated_child_mutation("kanban_authorize_existing_pr")
+    _require_orchestrator_tool("kanban_authorize_existing_pr")
+    _check(not os.environ.get("HERMES_KANBAN_RUN_ID") and _check_kanban_orchestrator_mode(),
+           "kanban_authorize_existing_pr is reserved for Kanban orchestrators outside worker runs")
+    task_id = _require_text(args, "task_id")
+    pr_url = _require_text(args, "pr_url")
+    operation = _require_text(args, "operation")
+    from hermes_cli.kanban_db_respawn_guard import authorize_existing_pr
+
+    with _board(args.get("board")) as (_, conn):
+        _check(authorize_existing_pr(conn, task_id, pr_url, operation),
+               "card must be unclaimed in todo, ready or review and assigned to the eligible role")
+    return _ok(task_id=task_id, pr_url=pr_url, operation=operation)
+
+
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
-# kanban_list / kanban_unblock route the board and are hidden from task workers.
-_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
+_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_authorize_existing_pr"})
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
@@ -1329,6 +1346,7 @@ _TOOLS = (
     ("kanban_attach_url", KANBAN_ATTACH_URL_SCHEMA, _handle_attach_url, "📎"),
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),
     ("kanban_create", KANBAN_CREATE_SCHEMA, _handle_create, "➕"),
+    ("kanban_authorize_existing_pr", KANBAN_AUTHORIZE_EXISTING_PR_SCHEMA, _handle_authorize_existing_pr, "🔗"),
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 

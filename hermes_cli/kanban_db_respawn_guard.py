@@ -54,12 +54,22 @@ _EXISTING_PR_OPERATIONS = {
 }
 _EXISTING_PR_AUTH_EVENT = "existing_pr_authorized"
 _EXEMPTION_INVALIDATORS = (
-    "assigned", "archived", "status", "descendant_invalidated", "review_reopened", "changes_requested",
+    "assigned", "archived", "completed", "status", "descendant_invalidated", "review_reopened", "changes_requested",
 )
 
 
+def _task_published_pr(conn, task_id: str, target: str) -> bool:
+    for run in conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id=? AND metadata IS NOT NULL", (task_id,),
+    ):
+        published = _kb._json_dict(run["metadata"]).get("published_pr")
+        if isinstance(published, str) and published.lower() == target.lower():
+            return True
+    return False
+
+
 def authorize_existing_pr(conn, task_id: str, pr_url: str, operation: str) -> bool:
-    """Record the operator's exact-PR scope without altering task state or handoff history."""
+    """Bind an assigned card to an existing PR without changing its lifecycle."""
     from hermes_cli.kanban_pr_acceptance import _PR
 
     if not isinstance(pr_url, str) or not _PR.fullmatch(pr_url) or operation not in _EXISTING_PR_OPERATIONS:
@@ -68,9 +78,11 @@ def authorize_existing_pr(conn, task_id: str, pr_url: str, operation: str) -> bo
         task = conn.execute(
             "SELECT assignee,status,claim_lock FROM tasks WHERE id=?", (task_id,),
         ).fetchone()
-        if (task is None or task["status"] not in {"ready", "review"} or task["claim_lock"] is not None
+        if (task is None or task["status"] not in {"todo", "ready", "review"} or task["claim_lock"] is not None
                 or task["assignee"] not in _EXISTING_PR_OPERATIONS[operation]):
             return False
+        if _task_published_pr(conn, task_id, pr_url):
+            raise ValueError("This card already published the PR. Use the native review or correction handoff.")
         _kb._append_event(conn, task_id, _EXISTING_PR_AUTH_EVENT, {
             "pr_url": pr_url, "operation": operation, "assignee": task["assignee"],
         })
@@ -103,13 +115,7 @@ def _authorized_existing_pr_comment(conn, task_id: str, task, comments) -> bool:
                 return False
             if re.match(r"[A-Za-z0-9_-]", body[match.end():]):
                 return False
-    for run in conn.execute(
-        "SELECT metadata FROM task_runs WHERE task_id=? AND metadata IS NOT NULL", (task_id,),
-    ):
-        published = _kb._json_dict(run["metadata"]).get("published_pr")
-        if isinstance(published, str) and published.lower() == target.lower():
-            return False
-    return True
+    return not _task_published_pr(conn, task_id, target)
 
 
 def check_respawn_guard(
