@@ -2638,6 +2638,7 @@ def complete_task(
             "worker_session_id": worker_session_id,
             "review_artifact": _review_artifact(metadata),
             "review_verdict": metadata.get("review_verdict"),
+            "review_producer_task_id": metadata.get("review_producer_task_id"),
         }
     acceptance = prepare_acceptance(
         conn, task_id, expected_run_id, metadata,

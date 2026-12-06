@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import (
-    _PR, _SHA, _collect_acceptance, _kanban_review_acceptance_basis,
+    _PR, _SHA, _collect_acceptance, _external_context_current, _kanban_review_acceptance_basis, _native_review_present,
 )
 
 
@@ -42,7 +42,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, *, native_revie
                                     or metadata.get("evidence_task_id"))
     return snapshot, _collect_acceptance(
         contract, published_pr, assignee, local_ci_evidence=evidence,
-        conn=conn, local_acceptance_task_id=local_acceptance_task_id, native_review=native_review,
+        conn=conn, local_acceptance_task_id=local_acceptance_task_id, native_review=native_review, review_subject=task_id,
     ), native_review
 
 
@@ -65,6 +65,12 @@ def _review_still_current(conn, receipt, *, native_review=None):
     basis = receipt.get("acceptance_basis")
     if not receipt.get("ok") or not basis:
         return True
+    if basis["kind"] == "independent_accept":
+        # The GitHub verdict is remote; a linked local evidence card can still
+        # have changed while reading it, so check the local state under CAS.
+        return not _native_review_present(conn, basis.get("github_evidence_task_id"), linked=True)
+    if basis["kind"] == "operator_authorised_review":
+        return _external_context_current(conn, basis["review_task_id"], basis)
     return basis == _kanban_review_acceptance_basis(
         conn, basis["review_task_id"], basis["pr_url"], basis["head_sha"],
         basis["policy_base_sha"], native_review=native_review,

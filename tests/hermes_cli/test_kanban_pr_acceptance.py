@@ -46,6 +46,16 @@ def github(tmp_path, monkeypatch):
                         {"context": name, "app": {"databaseId": app_id}} for name, app_id in contexts]}}}}}}
             elif self.path == "/repos/acme/repo/commits/" + "e" * 40:
                 value = {"sha": "e" * 40, "parents": [{"sha": state.get("merged_base", "c" * 40)}]}
+            elif "/contents/.github/peak-review-allowed-signers" in self.path:
+                import base64
+                signers = state.get("review_signers")
+                if not signers:
+                    self.send_error(404)
+                    return
+                value = {"encoding": "base64", "content": base64.b64encode(signers.encode()).decode()}
+            elif self.path == "/repos/acme/repo/git/ref/heads/main":
+                bases = state.get("base_ref_sequence")
+                value = {"object": {"sha": bases.pop(0) if bases else state.get("base_ref", "c" * 40)}}
             elif "/rules/branches/" in self.path:
                 value = [[]]
             elif self.path.endswith(("/check-runs/42/annotations?per_page=100",
@@ -92,8 +102,7 @@ def github(tmp_path, monkeypatch):
             elif "/statuses" in self.path:
                 value = [[]]
             elif self.path == "/repos/acme/repo/pulls/7/reviews?per_page=100":
-                value = [state.get("reviews", [{"id": 5, "user": {"id": 20}, "state": "APPROVED",
-                                                "commit_id": sha}])]
+                value = [state.get("reviews", [])]
             elif "/pulls/" in self.path:
                 value = {"head": {"sha": sha}, "base": {"ref": "main", "sha": "c" * 40,
                          "repo": {"default_branch": state.get("default_branch", "main")}},
@@ -125,12 +134,16 @@ def github(tmp_path, monkeypatch):
                   "    sys.exit(f'HTTP {exc.code} {exc.reason}')\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    from pathlib import Path
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     # Fixture credentials are served only by the loopback test transport.
     from hermes_cli import kanban_pr_acceptance
     monkeypatch.setattr(kanban_pr_acceptance, "_assignee_profile_home", lambda _profile: None)
     for profile in ("implementer", "reviewer"):
-        (tmp_path / "home" / "profiles" / profile).mkdir(parents=True)
+        directory = tmp_path / ".hermes" / "profiles" / profile
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text("{}\n", encoding="utf-8")
     kb.init_db()
     try:
         yield state
@@ -696,3 +709,165 @@ def test_merged_base_must_match_historical_review(github):
     ok, receipt = _complete_with_no_required(github)
     assert not ok
     assert "acceptance_basis" not in receipt
+
+
+def _kanban_tool(monkeypatch, handler, task_id, run_id, session_id, args):
+    with monkeypatch.context() as env:
+        env.setenv("HERMES_KANBAN_TASK", task_id)
+        env.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+        env.setenv("HERMES_SESSION_ID", session_id)
+        result = json.loads(handler({"task_id": task_id, **args}))
+        if handler.__name__ == "_handle_request_review":
+            assert result.get("ok"), result
+        return result
+
+
+@pytest.mark.platforms("linux")
+def test_native_review_tools_reclaim_retry_and_owner_admission(github, monkeypatch):
+    from tools import kanban_tools as kt
+    github["no_required"] = True
+    artifact = {"pr_url": PR, "head_sha": github["head"], "base_sha": "c" * 40}
+    evidence = {"head_sha": github["head"], "checks": {"local": {
+        "command": "pytest", "passed": 1, "output_sha256": "d" * 64}}}
+    with connect() as conn:
+        task = kb.create_task(conn, title="Governed delivery", completion_contract=PR, assignee="implementer")
+        producing = kb.claim_task(conn, task).current_run_id
+        assert _kanban_tool(monkeypatch, kt._handle_request_review, task, producing, "producer", {
+            "summary": "Exact PR ready", "reviewer": "reviewer", "metadata": {"review_artifact": artifact},
+        })["ok"]
+        abandoned = kb.claim_review_task(conn, task).current_run_id
+        assert kb.reclaim_task(conn, task)
+        reviewing = kb.claim_review_task(conn, task).current_run_id
+        assert abandoned != reviewing
+        with kb.write_txn(conn):
+            kb._append_event(conn, task, "owner_admitted", {"session_id": "admitted-session"}, run_id=reviewing)
+        metadata = {"review_artifact": artifact, "review_verdict": "ACCEPT", "local_ci_evidence": evidence}
+        assert not _kanban_tool(monkeypatch, kt._handle_complete, task, reviewing, "unrelated", {
+            "summary": "Review", "metadata": metadata,
+        }).get("ok", False)
+        verdict = kb.get_task(conn, task).last_failure_error
+        assert verdict and "no_required_checks" in verdict
+        assert _kanban_tool(monkeypatch, kt._handle_complete, task, reviewing, "admitted-session", {
+            "summary": "Review accepted", "metadata": metadata,
+        })["ok"]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("invalidator", [None, "archived", "review_reopened", "descendant_invalidated"])
+def test_standalone_review_card_through_tools_and_archival(github, monkeypatch, invalidator):
+    from tools import kanban_tools as kt
+    from hermes_cli.kanban_pr_acceptance_store import record_local_acceptance
+    github["no_required"] = True
+    artifact = {"pr_url": PR, "head_sha": github["head"], "base_sha": "c" * 40}
+    evidence = {"head_sha": github["head"], "checks": {"local": {
+        "command": "pytest", "passed": 2, "output_sha256": "d" * 64}}}
+    with connect() as conn:
+        source = kb.create_task(conn, title="Producer artifact", completion_contract=PR, assignee="implementer")
+        producing = kb.claim_task(conn, source).current_run_id
+        assert _kanban_tool(monkeypatch, kt._handle_request_review, source, producing, "producer", {
+            "summary": "Exact PR available", "reviewer": "reviewer", "metadata": {"review_artifact": artifact},
+        })["ok"]
+        review = kb.create_task(conn, title="Standalone independent review", completion_contract="local-only", assignee="reviewer")
+        reviewing = kb.claim_task(conn, review).current_run_id
+        assert _kanban_tool(monkeypatch, kt._handle_complete, review, reviewing, "reviewer", {
+            "summary": "Independent ACCEPT", "metadata": {
+                "review_artifact": artifact, "review_verdict": "ACCEPT", "review_producer_task_id": source,
+            },
+        })["ok"]
+        assert record_local_acceptance(conn, review, pr_url=PR, head_sha=github["head"], local_ci_evidence=evidence)["ok"]
+        if invalidator == "archived":
+            assert kb.archive_task(conn, review)
+        elif invalidator:
+            with kb.write_txn(conn):
+                kb._append_event(conn, review, invalidator)
+        metadata = {"published_pr": PR, "local_acceptance_task_id": review}
+        assert kb.complete_task(conn, source, result="done", metadata=metadata) is (invalidator is None)
+
+
+@pytest.mark.platforms("linux")
+def test_default_target_and_formal_github_acceptance(github):
+    github["reviews"] = [{"id": 5, "user": {"id": 20}, "state": "APPROVED",
+                          "commit_id": github["head"], "author_association": "COLLABORATOR"}]
+    ok, receipt = _complete_with_no_required(github, fault="no_run")
+    assert ok and receipt["acceptance_basis"]["kind"] == "independent_accept"
+    github["default_branch"] = "another-branch"
+    ok, receipt = _complete_with_no_required(github)
+    assert not ok and receipt["classification"] == "stale"
+
+
+@pytest.mark.platforms("linux")
+def test_signed_external_packet_verifies_and_is_bound_to_evidence_card(github, tmp_path, monkeypatch):
+    import subprocess
+    from hermes_cli.kanban_pr_acceptance_store import record_local_acceptance
+    from tools import kanban_tools as kt
+
+    github["no_required"] = True
+    artifact = {"pr_url": PR, "head_sha": github["head"], "base_sha": "c" * 40}
+    evidence = {"head_sha": github["head"], "checks": {"local": {
+        "command": "pytest", "passed": 3, "output_sha256": "d" * 64}}}
+    with connect() as conn:
+        source = kb.create_task(conn, title="Producer", completion_contract=PR, assignee="implementer")
+        producing = kb.claim_task(conn, source).current_run_id
+        assert _kanban_tool(monkeypatch, kt._handle_request_review, source, producing, "producer", {
+            "summary": "Exact PR available", "reviewer": "reviewer", "metadata": {"review_artifact": artifact},
+        })["ok"]
+        review = kb.create_task(conn, title="Operator-attested review", completion_contract="local-only")
+        assert kb.complete_task(conn, review, result="Existing operator evidence")
+        event_id = lambda card, kind: conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id=? AND kind=?", (card, kind),
+        ).fetchone()[0]
+        packet = {"review_task_id": review, "review_card_event_id": event_id(review, "completed"),
+                  "producer_task_id": source, "request_event_id": event_id(source, "review_requested"),
+                  "implementer_session_id": "producer", "reviewer_session_id": "external-session",
+                  "reviewer_client": "Antigravity", "review_artifact": artifact, "review_verdict": "ACCEPT"}
+        key = tmp_path / "operator"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        data = tmp_path / "packet.json"
+        data.write_text(json.dumps(packet, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "peak-independent-review", str(data)],
+                       check=True, capture_output=True)
+        evidence["external_review"] = {"packet": packet, "signature": data.with_suffix(".json.sig").read_text()}
+        def record():
+            return record_local_acceptance(conn, review, pr_url=PR, head_sha=github["head"], local_ci_evidence=evidence)
+        assert not record()["ok"]
+        github["review_signers"] = "peak-operator " + key.with_suffix(".pub").read_text()
+        import argparse
+        from hermes_cli import kanban, kanban_parser
+        parser = argparse.ArgumentParser()
+        kanban_parser.build_parser(parser.add_subparsers(dest="command"))
+        evidence_path = tmp_path / "signed-evidence.json"
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+        args = parser.parse_args([
+            "kanban", "record-acceptance", review, "--pr-url", PR,
+            "--head-sha", github["head"], "--local-ci-evidence-file", str(evidence_path),
+        ])
+        assert kanban.kanban_command(args) == 0
+        packet["reviewer_session_id"] = "forged"
+        assert not record()["ok"]
+        assert kb.complete_task(conn, source, result="done", metadata={"local_acceptance_task_id": review})
+
+
+@pytest.mark.platforms("linux")
+def test_owner_admission_accepts_verified_compression_continuation(github, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from hermes_cli.kanban_pr_acceptance import _session_provenance
+
+    lineage = SimpleNamespace(chain=lambda root: (root, "continuation"))
+    monkeypatch.setattr("persistence_assembly.open_persistence_reader",
+                        lambda *a, **kw: nullcontext(SimpleNamespace(lineage=lineage)))
+    with connect() as conn:
+        task = kb.create_task(conn, title="Managed review", assignee="reviewer")
+        run = kb.claim_task(conn, task).current_run_id
+        with kb.write_txn(conn):
+            kb._append_event(conn, task, "owner_admitted", {"session_id": "original"}, run_id=run)
+        assert _session_provenance(conn, task, run, "reviewer", "continuation") == "original"
+        assert _session_provenance(conn, task, run, "reviewer", "another-session") is None
+
+
+@pytest.mark.platforms("linux")
+def test_target_branch_movement_rejects_unchanged_pr_cached_base(github):
+    github["base_ref_sequence"] = ["c" * 40, "e" * 40]
+    ok, receipt = _complete_with_no_required(github)
+    assert not ok
+    assert receipt["classification"] == "stale"
