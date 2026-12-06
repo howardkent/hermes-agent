@@ -18,7 +18,7 @@ RESTART_FLAGS = ["restart_with_redirected_messages", "restart_with_rebuilt_messa
 MAX_RETRIES = 3
 
 
-def _apply(agent, flag: str | None, restart_count: int, response=None):
+def _apply(agent, flag: str | None, restart_count: int, response=None, fallback_hop_count=0):
     """Run one iteration's restart handling; ``flag=None`` with a response means the model answered."""
     _retry = TurnRetryState()
     if flag:
@@ -27,7 +27,8 @@ def _apply(agent, flag: str | None, restart_count: int, response=None):
         agent, _retry=_retry, response=response, interrupted=False, messages=[],
         conversation_history=[], user_message="hi", api_kwargs={}, current_turn_user_idx=0,
         final_response=None, retry_count=0, max_retries=MAX_RETRIES, api_call_count=1,
-        restart_count=restart_count, length_continue_retries=0,
+        restart_count=restart_count, fallback_hop_count=fallback_hop_count,
+        max_fallback_restarts=MAX_RETRIES, length_continue_retries=0,
         _preflight_compression_blocked=True, _turn_exit_reason="unknown",
     )
 
@@ -57,13 +58,20 @@ def test_back_to_back_restart_refunds_are_bounded(flag):
     """Re-arming the flag every iteration breaks after ``max_retries`` refunds instead of
     refunding forever (the turn ends, so the session turn lease is released)."""
     agent = _agent()
-    restart_count, verdicts = 0, []
+    restart_count, fallback_hop_count, verdicts = 0, 0, []
     while len(verdicts) < MAX_RETRIES + 5 and (not verdicts or verdicts[-1].action != "break"):
-        verdicts.append(_apply(agent, flag, restart_count))
+        verdicts.append(_apply(agent, flag, restart_count, fallback_hop_count=fallback_hop_count))
         restart_count = verdicts[-1].restart_count
+        fallback_hop_count = verdicts[-1].fallback_hop_count
     assert [v.action for v in verdicts] == ["continue"] * MAX_RETRIES + ["break"]
     assert agent.iteration_budget.refunds == MAX_RETRIES
-    assert verdicts[-1]._turn_exit_reason.endswith("restart_limit_exceeded")
+    # The rebuilt path has its own budget and stops on a repeated rebuild.
+    expected_reason = (
+        "fallback_rebuild_limit_exceeded"
+        if flag == "restart_with_rebuilt_messages"
+        else "redirect_restart_limit_exceeded"
+    )
+    assert verdicts[-1]._turn_exit_reason == expected_reason
     # The correction that tripped the redirect cap is handed back as the next user turn.
     assert agent.steered == (["last correction"] if flag == "restart_with_redirected_messages" else [])
 
@@ -112,3 +120,142 @@ def test_response_between_restarts_resets_the_bound(flag):
         restart_count = verdict.restart_count
     assert actions == ["continue"] * (3 * MAX_RETRIES)
     assert agent.steered == []
+
+
+def _apply_fallback(
+    agent, *, restart_count: int = 0, fallback_hop_count: int = 0,
+    max_fallback_restarts: int = 4, index: int = 0, response=None, rebuild: bool = True,
+):
+    _retry = TurnRetryState()
+    if rebuild:
+        _retry.restart_with_rebuilt_messages = True
+    return apply_retry_restarts(
+        agent, _retry=_retry, response=response, interrupted=False, messages=[],
+        conversation_history=[], user_message="hi", api_kwargs={}, current_turn_user_idx=0,
+        final_response=None, retry_count=0, max_retries=MAX_RETRIES, api_call_count=1,
+        restart_count=restart_count, fallback_hop_count=fallback_hop_count,
+        max_fallback_restarts=max_fallback_restarts,
+        length_continue_retries=0,
+        _preflight_compression_blocked=True, _turn_exit_reason="unknown",
+    )
+
+
+def _fallback_agent(chain_len: int, index: int = 0):
+    agent = _agent()
+    agent._fallback_chain = [f"route-{i}" for i in range(chain_len)]
+    agent._fallback_index = index
+    return agent
+
+
+@pytest.mark.parametrize("trigger,prior_hops", [
+    ("invalid_response", 2),
+    ("stream_abort", 1),
+])
+@pytest.mark.parametrize("chain_len", [4, 5, 6])
+def test_fallback_cascade_reaches_healthy_next_route(trigger, prior_hops, chain_len):
+    """A cascade across the whole chain is not truncated by the redirect budget.
+
+    #26: the reproduced run had already rebuilt 3 times (redirect counter at the cap of
+    3) and needed a 4th to reach Beam. Fallback rebuilds are route hops with their own
+    budget (the chain length), so the redirect counter staying at 3 must not cut the
+    cascade; the healthy next route is reached and the iteration budget is refunded.
+    """
+    agent = _fallback_agent(chain_len)
+    restart_count, hop, verdicts = 3, prior_hops, []
+    for _ in range(chain_len - prior_hops):
+        verdict = _apply_fallback(
+            agent, restart_count=restart_count, fallback_hop_count=hop,
+            max_fallback_restarts=chain_len, index=0,
+        )
+        verdicts.append(verdict)
+        restart_count = verdict.restart_count
+        hop = verdict.fallback_hop_count
+    assert [v.action for v in verdicts] == ["continue"] * (chain_len - prior_hops)
+    assert verdicts[-1].fallback_hop_count == chain_len
+    assert all(v._preflight_compression_blocked is False for v in verdicts)
+    assert agent.iteration_budget.refunds == chain_len - prior_hops
+    # The rebuild did not consume a redirect restart or the shared redirect budget.
+    assert all(v.restart_count == 3 for v in verdicts)
+
+
+@pytest.mark.parametrize("index", [0, 2])
+def test_fallback_rebuild_budget_stops_repeated_same_route(index):
+    """A repeated rebuild stays a guard abort even with the cursor at the chain end."""
+    agent = _fallback_agent(2)
+    verdicts = [
+        _apply_fallback(agent, fallback_hop_count=i, max_fallback_restarts=2, index=index)
+        for i in range(3)
+    ]
+    assert [v.action for v in verdicts] == ["continue", "continue", "break"]
+    assert verdicts[2]._turn_exit_reason == "fallback_rebuild_limit_exceeded"
+    assert verdicts[2].fallback_hop_count == 3
+    assert agent.iteration_budget.refunds == 2
+
+
+def test_fallback_rebuild_does_not_consume_redirect_budget():
+    """At the redirect cap, a fallback rebuild is still a new route hop and proceeds."""
+    agent = _fallback_agent(5)
+    verdict = _apply_fallback(
+        agent, restart_count=MAX_RETRIES, fallback_hop_count=0,
+        max_fallback_restarts=5, index=0,
+    )
+    assert verdict.action == "continue"
+    assert verdict.restart_count == MAX_RETRIES
+    assert verdict.fallback_hop_count == 1
+
+
+def test_response_between_fallback_rebuilds_resets_budget():
+    """A response starts the fallback rebuild budget over, as the redirect bound does."""
+    agent = _fallback_agent(2)
+    first = _apply_fallback(agent, fallback_hop_count=0, max_fallback_restarts=2, index=0)
+    second = _apply_fallback(agent, fallback_hop_count=1, max_fallback_restarts=2, index=0)
+    assert (first.action, second.action) == ("continue", "continue")
+    done = _apply_fallback(
+        agent, fallback_hop_count=2, max_fallback_restarts=2, index=0,
+        response=SimpleNamespace(), rebuild=False,
+    )
+    assert (done.action, done.fallback_hop_count) == ("fallthrough", 0)
+    third = _apply_fallback(agent, fallback_hop_count=0, max_fallback_restarts=2, index=0)
+    assert third.action == "continue"
+
+
+@pytest.mark.parametrize("cooled_before", [0, 1, 3])
+def test_cooling_routes_do_not_shrink_the_fallback_budget(cooled_before):
+    """Skipped/cooling routes are not rebuild hops: the budget is the full chain length, so
+    reaching a later route after several skips still has hops to spare (#26)."""
+    chain_len = 5
+    agent = _fallback_agent(chain_len, index=cooled_before)
+    verdicts = [
+        _apply_fallback(
+            agent, fallback_hop_count=i, max_fallback_restarts=chain_len,
+            index=cooled_before,
+        )
+        for i in range(chain_len - cooled_before)
+    ]
+    assert [v.action for v in verdicts] == ["continue"] * (chain_len - cooled_before)
+    assert verdicts[-1].fallback_hop_count == chain_len - cooled_before
+
+
+def test_loop_wiring_carries_fallback_hop_count_and_pending_tool_result():
+    """The loop keeps the hop count across iterations and never drops the pending tool result."""
+    from agent.conversation_loop import _LoopState, _run_phase
+
+    agent = _fallback_agent(4)
+    pending = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
+    state = _LoopState(
+        user_message="hi", system_message="sys", moa_config=None, original_user_message="hi",
+        conversation_history=[], effective_task_id="t", turn_id="1",
+        _should_review_memory=False, _plugin_user_context=None, _ext_prefetch_cache=None,
+        messages=[{"role": "user", "content": "hi"}, pending],
+        active_system_prompt="sys", current_turn_user_idx=0,
+        _preflight_compression_blocked=True, max_compression_attempts=3,
+        max_fallback_restarts=4, fallback_hop_count=0, restart_count=MAX_RETRIES,
+        api_call_count=1,
+    )
+    state._retry = TurnRetryState()
+    state._retry.restart_with_rebuilt_messages = True
+    verdict = _run_phase(apply_retry_restarts, agent, state)
+    assert verdict.action == "continue"
+    assert (state.fallback_hop_count, state.restart_count) == (1, MAX_RETRIES)
+    assert state.messages[1] is pending  # pending tool result preserved, not replayed/duplicated
+    assert state._preflight_compression_blocked is False

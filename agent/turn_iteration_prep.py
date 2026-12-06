@@ -429,6 +429,7 @@ class RetryRestartVerdict:
     final_response: Any
     retry_count: Any
     restart_count: Any
+    fallback_hop_count: Any
     api_call_count: Any
     _preflight_compression_blocked: Any
     _turn_exit_reason: Any
@@ -438,7 +439,8 @@ def apply_retry_restarts(
     agent: Any, *, _retry: Any, response: Any, interrupted: Any, messages: Any,
     conversation_history: Any, user_message: Any, api_kwargs: Any, current_turn_user_idx: Any,
     final_response: Any, retry_count: Any, max_retries: Any, api_call_count: Any,
-    restart_count: Any, length_continue_retries: Any,
+    restart_count: Any, fallback_hop_count: Any, max_fallback_restarts: Any,
+    length_continue_retries: Any,
     _preflight_compression_blocked: Any, _turn_exit_reason: Any,
 ) -> RetryRestartVerdict:
     """Consume the ``TurnRetryState`` restart flags after the retry loop, in the original
@@ -446,10 +448,16 @@ def apply_retry_restarts(
     assistant item; ``restart_with_rebuilt_messages`` is the single consumer that clears
     ``_preflight_compression_blocked`` so the fallback gets a fresh preflight (#84733).
 
-    The two refunding restart paths (redirect and rebuilt-for-fallback) are bounded by
-    ``max_retries`` via ``restart_count`` (restarts since the last response) so a runaway
-    interrupt/redirect that keeps re-arming a restart flag cannot refund the budget
-    forever and hold the turn lease indefinitely."""
+    The two refunding restart paths are bounded separately. Redirect/interrupt restarts keep
+    the shared ``restart_count``/``max_retries`` backstop. Fallback rebuilds are ordered route
+    hops and get a dedicated budget of ``max_fallback_restarts`` (the configured fallback
+    chain length): each distinct fallback entry may be rebuilt once, so a legitimate cascade
+    across a long chain is not aborted by the redirect budget (peak-hermes #26).
+    Re-exceeding the fallback budget is a non-progress/repeated-route cycle, not a new hop.
+
+    Redirect/interrupt restarts are bounded by ``max_retries`` via ``restart_count``
+    (restarts since the last response) so a runaway interrupt/redirect that keeps re-arming a
+    restart flag cannot refund the budget forever and hold the turn lease indefinitely."""
 
     from agent.conversation_loop import (
         _HANDOFF_SKIP_FINAL_RESPONSE, _should_skip_model_call_for_reference_handoff
@@ -459,6 +467,7 @@ def apply_retry_restarts(
         return RetryRestartVerdict(
             action=action, current_turn_user_idx=current_turn_user_idx,
             final_response=final_response, retry_count=retry_count, restart_count=restart_count,
+            fallback_hop_count=fallback_hop_count,
             api_call_count=api_call_count,
             _preflight_compression_blocked=_preflight_compression_blocked,
             _turn_exit_reason=_turn_exit_reason,
@@ -523,16 +532,20 @@ def apply_retry_restarts(
         return _verdict("continue")
 
     if _retry.restart_with_rebuilt_messages:
-        restart_count += 1
-        if restart_count > max_retries:
-            # A stall/failure keeps re-escalating to the fallback chain: stop refunding the
-            # iteration budget and re-issuing, or a runaway turn holds the turn lease
-            # indefinitely (rebuilt restarts previously had no bound).
-            _turn_exit_reason = "rebuilt_restart_limit_exceeded"
+        # Fallback rebuilds are ordered route hops, not redirect restarts: give them a
+        # dedicated budget (the configured chain length) so a legitimate cascade across a
+        # long chain reaches its last route instead of tripping the redirect budget (#26).
+        fallback_hop_count += 1
+        if fallback_hop_count > max_fallback_restarts:
+            chain = list(getattr(agent, "_fallback_chain", None) or [])
+            index = int(getattr(agent, "_fallback_index", 0) or 0)
+            # The cursor advances on selection, before the selected route is attempted.
+            # Only the terminal provider-failure path can establish chain exhaustion.
+            _turn_exit_reason = "fallback_rebuild_limit_exceeded"
             logger.warning(
-                "Rebuilt-message restart limit (%s) exceeded; ending turn instead of "
-                "refunding the iteration budget indefinitely.",
-                max_retries,
+                "Fallback rebuild budget (%s hops, chain=%d, index=%d) exhausted; ending turn "
+                "with %s instead of re-issuing a repeated rebuild.",
+                fallback_hop_count, len(chain), index, _turn_exit_reason,
             )
             return _verdict("break")
         # A stall/failure escalated to the fallback chain: re-issue against the
@@ -563,4 +576,7 @@ def apply_retry_restarts(
     # Counting every mid-turn correction for the whole turn ended healthy interactive
     # turns on the (max_retries + 1)th message (#128000).
     restart_count = 0
+    # A response starts the fallback rebuild budget over too: a completed turn is not a
+    # non-progress rebuild cycle, and the next turn must get the full chain budget.
+    fallback_hop_count = 0
     return _verdict("fallthrough")

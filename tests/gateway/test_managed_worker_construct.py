@@ -64,6 +64,14 @@ class Backup(Primary):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if body.get('messages'):
             self.server.requests.append(body)
+        if body.get('model') in getattr(self.server, 'refuse_models', set()):
+            data = json.dumps({'error': {'message': 'Temporary rate limit', 'type': 'rate_limit_error'}}).encode()
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         _reply(self, body, 'BACKUP_OK')
 
 
@@ -74,7 +82,7 @@ def _serve(cls):
     return server
 
 
-def run_pair(tmp_path, extra_config, turn, *, before_create=None, **create_params):
+def run_pair(tmp_path, extra_config, turn, *, before_create=None, chain_length=1, **create_params):
     """Boot one ordinary daemon; create an in-process and a managed session from the same config;
     run ``turn(ws, sid, name, settle, servers)`` for each and return its results by session.
     ``before_create(home)`` edits the profile after the daemon started, before each create."""
@@ -87,11 +95,13 @@ def run_pair(tmp_path, extra_config, turn, *, before_create=None, **create_param
     config = {'gateway': {'multiplex_profiles': False, 'managed_workers': False},
               'model': {'provider': 'custom', 'default': 'primary-model', 'base_url': purl},
               'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []},
-              'fallback_providers': [{'provider': 'custom', 'model': 'backup-model', 'base_url': burl,
-                                      'api_key': 'loopback-only'}], **extra_config(home)}
+              'fallback_providers': [{'provider': 'custom', 'model': f'backup-model-{i}' if chain_length > 1 else 'backup-model',
+                                      'base_url': burl, 'api_key': 'loopback-only'} for i in range(chain_length)],
+              **extra_config(home)}
     (home / 'config.yaml').write_text(json.dumps(config))
     env = {**child_env(), **{k: os.environ[k] for k in ('TIRITH_ENABLED',) if k in os.environ}}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
+               PYTHONPATH=str(root) + os.pathsep + os.environ.get('PYTHONPATH', ''),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=purl)
 
     def query(sql, args=()):
@@ -101,9 +111,15 @@ def run_pair(tmp_path, extra_config, turn, *, before_create=None, **create_param
     async def settle(ws, sid, request_id, text):
         submitted = await rpc(ws, 'prompt.submit', session_id=sid, input_id=request_id, text=text)
         assert 'result' in submitted, submitted
-        await async_wait_until(
-            lambda: query('SELECT status FROM session_admissions WHERE request_id=?', (request_id,)) == [('terminal',)],
-            timeout=120, interval=.05, what=f'admission {request_id} terminal')
+        try:
+            await async_wait_until(
+                lambda: query('SELECT status FROM session_admissions WHERE request_id=?', (request_id,)) == [('terminal',)],
+                timeout=120, interval=.05, what=f'admission {request_id} terminal')
+        except AssertionError as exc:
+            log = home / 'restart.log'
+            detail = log.read_text()[-5000:] if log.exists() else '<no restart log>'
+            raise AssertionError(f'{exc}; admissions={query("SELECT request_id,status FROM session_admissions")}; '
+                                 f'worker_log={detail}') from exc
         [(admission,)] = query('SELECT admission_id FROM session_admissions WHERE request_id=?', (request_id,))
         receipt = await rpc(ws, 'prompt.receipt', session_id=sid, admission_id=admission, include_result=True)
         return receipt['result']['result']
@@ -149,6 +165,26 @@ def test_managed_turn_falls_back_like_the_in_process_turn(tmp_path):
     for name in ('inproc', 'managed'):
         assert results[name]['result'] == expected, (name, results)
         assert results[name]['backup_models'] == {'backup-model'}, results
+    assert (results['inproc']['workers'], results['managed']['workers']) == (0, 1), results
+
+
+@pytest.mark.platforms("linux")
+def test_long_fallback_chain_reaches_final_model_inproc_and_managed(tmp_path):
+    """Gateway and managed child both issue the final request after four rebuilt failures."""
+    async def turn(ws, sid, name, settle, servers):
+        servers.primary.refuse = True
+        servers.backup.refuse_models = {f'backup-model-{i}' for i in range(4)}
+        start = len(servers.backup.requests)
+        result = await settle(ws, sid, name + '-cascade', 'NEED_LAST_ROUTE')
+        return {'result': {k: result.get(k) for k in ('final_response', 'failed', 'completed', 'model')},
+                'attempted': [r.get('model') for r in servers.backup.requests[start:]]}
+
+    results = run_pair(tmp_path, lambda home: {}, turn, chain_length=5)
+    for name in ('inproc', 'managed'):
+        assert results[name]['result'] == {
+            'final_response': 'BACKUP_OK', 'failed': False, 'completed': True,
+            'model': 'backup-model-4'}, (name, results)
+        assert results[name]['attempted'] == [f'backup-model-{i}' for i in range(5)], results
     assert (results['inproc']['workers'], results['managed']['workers']) == (0, 1), results
 
 

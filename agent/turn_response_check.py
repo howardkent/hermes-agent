@@ -17,7 +17,7 @@ from agent.credential_auth_recovery import end_auth_episodes
 from agent.error_classifier import FailoverReason
 from agent.prompt_cache_lifecycle import start_prompt_cache_warming
 from agent.turn_api_call import stop_thinking_spinner
-from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
+from agent.turn_failure_copy import invalid_response_failure_reason, mark_fallback_chain_exhausted, provider_label_for, site_copy, stamp_failure
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
 from agent.turn_usage import record_response_usage
 
@@ -335,14 +335,14 @@ def retry_invalid_response(
         _final_response = site_copy(
             "invalid_response", label=_label, attempts=max_retries, detail=_failure_hint,
         )
-        return _verdict("return", stamp_failure({
+        return _verdict("return", mark_fallback_chain_exhausted(stamp_failure({
             "final_response": _final_response,
             "messages": messages,
             "completed": False,
             "api_calls": api_call_count,
             "error": f"Invalid API response after {max_retries} retries: {_failure_hint}",
             "failed": True,
-        }, invalid_response_failure_reason(response), True))
+        }, invalid_response_failure_reason(response), True), agent))
 
     wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
     agent._buffer_vprint(f"⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...")

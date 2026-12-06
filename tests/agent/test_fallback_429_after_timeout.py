@@ -26,6 +26,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from run_agent import AIAgent
 
 def _make_tool_defs():
@@ -154,5 +156,121 @@ class TestFallbackChainResetOnTransportRecovery:
         mock_resolve.assert_called_once()
         assert agent._fallback_activated is True
         assert agent.model == "glm-4.7"
+
+def _run_long_cascade(failure="rate_limit", *, tool_first=False, exhausted=False, skipped=()):
+    """Exercise real turn routing with transport-boundary responses, not synthetic retry state."""
+    chain = [
+        {"provider": "zai", "model": f"glm-fallback-{i}",
+         "base_url": "https://open.bigmodel.cn/api/coding/paas/v4"}
+        for i in range(5)
+    ]
+    agent = _make_agent_with_fallback(chain)
+    agent._api_max_retries = 1
+    agent._unavailable_fallback_keys = {
+        ("zai", f"glm-fallback-{i}", "https://open.bigmodel.cn/api/coding/paas/v4")
+        for i in skipped
+    }
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model, list(api_kwargs["messages"])))
+        if tool_first and len(calls) == 1:
+            tool_call = SimpleNamespace(
+                id="call-once", type="function",
+                function=SimpleNamespace(name="web_search", arguments="{}"),
+            )
+            choice = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tool_call]),
+                                     finish_reason="tool_calls")
+            return SimpleNamespace(choices=[choice], model=agent.model, usage=None)
+        if agent.model != "glm-fallback-4" or exhausted:
+            if failure == "mixed":
+                if agent.model == "glm-fallback-1":
+                    raise ConnectionError("stream aborted before completion")
+                if agent.model == "glm-fallback-2":
+                    return SimpleNamespace(choices=None, model=agent.model, usage=None)
+                raise RateLimitError()  # primary/ACP free-limit, then shared-pool 429
+            if failure == "invalid_response":
+                return SimpleNamespace(choices=None, model=agent.model, usage=None)
+            if failure == "stream_abort":
+                raise ConnectionError("stream aborted before completion")
+            raise RateLimitError()
+        return _mock_response("LAST_ROUTE_OK")
+
+    client = MagicMock()
+    client.api_key = "primary-key-abcdef12"
+    client.base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+    client._custom_headers = None
+    client.default_headers = None
+    with (
+        patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch("tools.calls.handle_function_call", return_value="tool-result-once") as tool_execution,
+        patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+        patch("agent.agent_runtime_helpers.time.sleep"),
+        patch("agent.auxiliary_client.resolve_provider_client", side_effect=lambda *args, **kw: (client, kw.get("model") or args[1])),
+        patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
+        patch("agent.model_metadata.get_model_context_length", return_value=200000),
+    ):
+        result = agent.run_conversation("hello")
+    return result, calls, agent, tool_execution
+
+
+@pytest.mark.parametrize("failure", ["rate_limit", "invalid_response", "stream_abort"])
+def test_long_fallback_cascade_attempts_healthy_last_route(failure):
+    """Actual malformed, aborted and 429 requests traverse the configured route chain."""
+    result, calls, agent, _ = _run_long_cascade(failure)
+    assert result["completed"] is True, result
+    assert result["final_response"] == "LAST_ROUTE_OK"
+    assert [model for _, model, _ in calls] == ["glm-5.1", *(f"glm-fallback-{i}" for i in range(5))]
+    assert agent._fallback_index == 5
+
+
+def test_production_mixed_failure_sequence_reaches_healthy_route():
+    """429 -> ACP-style limit -> stream abort -> malformed -> 429 -> healthy route."""
+    result, calls, agent, _ = _run_long_cascade("mixed")
+    assert result["completed"] is True, result
+    assert result["final_response"] == "LAST_ROUTE_OK"
+    assert [model for _, model, _ in calls] == [
+        "glm-5.1", *(f"glm-fallback-{i}" for i in range(5)),
+    ]
+    assert agent._fallback_index == 5
+
+
+def test_skipped_fallback_routes_do_not_consume_rebuilds():
+    result, calls, agent, _ = _run_long_cascade(skipped={0, 2})
+    assert result["completed"] is True, result
+    assert [model for _, model, _ in calls] == [
+        "glm-5.1", "glm-fallback-1", "glm-fallback-3", "glm-fallback-4",
+    ]
+    assert agent._fallback_index == 5
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("rate_limit", "rate_limit"), ("invalid_response", "invalid_response"),
+])
+def test_final_route_attempted_before_genuine_failure(failure, reason):
+    result, calls, agent, _ = _run_long_cascade(failure, exhausted=True)
+    assert result["completed"] is False, result
+    assert [model for _, model, _ in calls] == ["glm-5.1", *(f"glm-fallback-{i}" for i in range(5))]
+    assert agent._fallback_index == 5
+    assert result["turn_exit_reason"] == "fallback_chain_exhausted", result
+    assert result["failure_reason"] == reason, result
+    assert "Fallback chain exhausted" in result["final_response"], result
+    assert ("rate limit" if failure == "rate_limit" else "invalid") in str(result).lower(), result
+
+
+def test_tool_result_survives_rebuilt_requests_without_reexecution():
+    result, calls, _, tool_execution = _run_long_cascade(tool_first=True)
+    assert result["completed"] is True, result
+    tool_execution.assert_called_once()
+    assert [model for _, model, _ in calls] == [
+        "glm-5.1", "glm-5.1", *(f"glm-fallback-{i}" for i in range(5)),
+    ]
+    for _, _, messages in calls[1:]:
+        assert len([m for m in messages if m.get("tool_call_id") == "call-once"]) == 1
+        assert len([m for m in messages if m.get("role") == "assistant" and m.get("tool_calls")]) == 1
+
 
 # Defensive: pure-timeout cycle without 429 still works
