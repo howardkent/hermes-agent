@@ -959,7 +959,13 @@ def _host_default_headers_factory(base_url: str):
 def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
     """OpenAI-client kwargs mirroring a router-resolved client, keeping its provider headers
     (SDK stores them in ``_custom_headers``; older/mocked clients expose ``default_headers``)."""
-    kwargs = {"api_key": client.api_key, "base_url": str(client.base_url)}
+    # Native/ACP shims (e.g., OpenCodeFreeClient) declare HERMES_SKIP_TRANSPORT_WRAP and
+    # do not use HTTP API keys.
+    from agent.auxiliary_client import _client_declares
+    if _client_declares(client, "HERMES_SKIP_TRANSPORT_WRAP"):
+        kwargs = {"base_url": str(client.base_url)}
+    else:
+        kwargs = {"api_key": client.api_key, "base_url": str(client.base_url)}
     if timeout is not None:
         kwargs["timeout"] = timeout
     headers = (

@@ -130,6 +130,50 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
+    # ACP free-usage limit is a shared quota: mark all ACP candidates excluded until reset.
+    # Detect ACP failure via the classified verdict's error_context (provider may have already switched).
+    _is_acp_failure = False
+    if isinstance(getattr(classified, "error_context", None), dict):
+        if classified.error_context.get("allowance_scope") == "acp_free_usage":
+            _is_acp_failure = True
+    if not _is_acp_failure:
+        _msg = str(api_error).lower()
+        if "provider.free-limit" in _msg or "provider.free limit" in _msg:
+            _is_acp_failure = True
+    if not _is_acp_failure:
+        _msg = str(api_error).lower()
+        if "opencode acp" in _msg and ("free-limit" in _msg or "free usage limit" in _msg):
+            _is_acp_failure = True
+    if _is_acp_failure:
+        _ec = None
+        if isinstance(getattr(classified, "error_context", None), dict):
+            _ec = classified.error_context
+        if _ec is None and isinstance(error_context, dict):
+            _ec = error_context
+        _reset = (_ec or {}).get("reset_at") if isinstance(_ec, dict) else None
+        if _reset is not None:
+            try:
+                agent._acp_free_limit_reset_at = float(_reset)
+            except (TypeError, ValueError):
+                agent._acp_free_limit_reset_at = __import__("time").time() + 11 * 3600
+        else:
+            agent._acp_free_limit_reset_at = __import__("time").time() + 11 * 3600
+
+    # OpenRouter free-models daily quota is shared across all :free models.
+    _msg_lower = str(api_error).lower()
+    if "free-models-per-day" in _msg_lower or "free models per day" in _msg_lower:
+        import time as _t
+        _reset = None
+        if isinstance(getattr(classified, "error_context", None), dict):
+            _reset = classified.error_context.get("reset_at")
+        if _reset is not None:
+            try:
+                agent._openrouter_free_limit_reset_at = float(_reset)
+            except (TypeError, ValueError):
+                agent._openrouter_free_limit_reset_at = _t.time() + 24 * 3600
+        else:
+            agent._openrouter_free_limit_reset_at = _t.time() + 24 * 3600
+
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,
