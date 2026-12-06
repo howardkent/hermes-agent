@@ -65,10 +65,9 @@ def test_back_to_back_restart_refunds_are_bounded(flag):
         fallback_hop_count = verdicts[-1].fallback_hop_count
     assert [v.action for v in verdicts] == ["continue"] * MAX_RETRIES + ["break"]
     assert agent.iteration_budget.refunds == MAX_RETRIES
-    # The rebuilt path now has its own hop budget; it still stops after max_retries rebuilds
-    # rather than the redirect counter, but names the new reason.
+    # The rebuilt path has its own budget and stops on a repeated rebuild.
     expected_reason = (
-        "fallback_chain_exhausted"
+        "fallback_rebuild_limit_exceeded"
         if flag == "restart_with_rebuilt_messages"
         else "redirect_restart_limit_exceeded"
     )
@@ -179,11 +178,12 @@ def test_fallback_cascade_reaches_healthy_next_route(trigger, prior_hops, chain_
     assert all(v.restart_count == 3 for v in verdicts)
 
 
-def test_fallback_rebuild_budget_stops_repeated_same_route():
-    """A rebuild armed without advancing the route is a non-progress cycle, not a new hop."""
+@pytest.mark.parametrize("index", [0, 2])
+def test_fallback_rebuild_budget_stops_repeated_same_route(index):
+    """A repeated rebuild stays a guard abort even with the cursor at the chain end."""
     agent = _fallback_agent(2)
     verdicts = [
-        _apply_fallback(agent, fallback_hop_count=i, max_fallback_restarts=2, index=0)
+        _apply_fallback(agent, fallback_hop_count=i, max_fallback_restarts=2, index=index)
         for i in range(3)
     ]
     assert [v.action for v in verdicts] == ["continue", "continue", "break"]

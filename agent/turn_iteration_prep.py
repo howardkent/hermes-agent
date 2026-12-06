@@ -539,14 +539,9 @@ def apply_retry_restarts(
         if fallback_hop_count > max_fallback_restarts:
             chain = list(getattr(agent, "_fallback_chain", None) or [])
             index = int(getattr(agent, "_fallback_index", 0) or 0)
-            if not chain or index >= len(chain):
-                # No eligible route remains: genuine chain exhaustion, reported separately
-                # from a non-progress rebuild cycle so the operator can tell them apart.
-                _turn_exit_reason = "fallback_chain_exhausted"
-            else:
-                # A rebuild was armed without advancing the route (reset/repeated entry):
-                # a non-progress cycle. Stop refunding the iteration budget.
-                _turn_exit_reason = "fallback_rebuild_limit_exceeded"
+            # The cursor advances on selection, before the selected route is attempted.
+            # Only the terminal provider-failure path can establish chain exhaustion.
+            _turn_exit_reason = "fallback_rebuild_limit_exceeded"
             logger.warning(
                 "Fallback rebuild budget (%s hops, chain=%d, index=%d) exhausted; ending turn "
                 "with %s instead of re-issuing a repeated rebuild.",
