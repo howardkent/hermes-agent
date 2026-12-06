@@ -519,9 +519,15 @@ def _run_protected_sync_provider_call(callback: Callable[[dict[str, Any]], Any],
 
 def _client_declares(client_obj: Any, flag: str) -> bool:
     """Whether ``client_obj`` (or its class) sets ``flag`` truthy; absent → False. Capability declaration,
-    not isinstance, so out-of-tree clients can opt out of wrappers unimported (cf. SUPPORTS_HERMES_TOOL_CALLS)."""
+    not isinstance, so out-of-tree clients can opt out of wrappers unimported (cf. SUPPORTS_HERMES_TOOL_CALLS).
+    Checks class hierarchy to avoid MagicMock false positives (getattr on mock returns truthy mock)."""
     try:
-        return bool(getattr(client_obj, flag, False))
+        # Check class hierarchy for the flag (class attribute), not instance attribute
+        for cls in type(client_obj).__mro__:
+            if flag in cls.__dict__:
+                val = cls.__dict__[flag]
+                return bool(val)
+        return False
     except Exception:
         return False
 

@@ -33,7 +33,7 @@ from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_
 from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
     _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
-    provider_label_for, site_copy, stamp_failure,
+    provider_label_for, site_copy, stamp_failure, mark_fallback_chain_exhausted,
 )
 from agent.route_verdicts import route_visit
 from agent.turn_retry_state import TurnRetryState
@@ -1345,7 +1345,7 @@ def max_retries_exhausted_result(
         _stamp_free_tier(result, _free_tier_kind, (
             _welcome_tier_guidance(classified, model=model, in_chat=True, door=False)
             if _welcome_hint else _final_response))
-    return result
+    return mark_fallback_chain_exhausted(result, agent)
 
 
 def log_api_error_attempt(

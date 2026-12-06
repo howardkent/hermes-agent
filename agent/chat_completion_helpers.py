@@ -1885,6 +1885,20 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         return True
     if not fb_provider or not fb_model:
         return True
+    # ACP free-usage limit is a shared quota across all opencode-free-acp candidates.
+    # When one fails, every ACP candidate is temporarily excluded until reset_at.
+    # Checked first so shared-quota exhaustion takes precedence over per-credential state.
+    if fb_provider == "opencode-free-acp":
+        reset_at = getattr(agent, "_acp_free_limit_reset_at", None)
+        if reset_at is not None and time.time() < reset_at:
+            logger.warning("Fallback skip: %s/%s ACP free-usage limit active until %s", fb_provider, fb_model, reset_at)
+            return True
+    # OpenRouter free-models daily quota is shared across all :free models.
+    if fb_provider == "openrouter" and fb_model.endswith(":free"):
+        reset_at = getattr(agent, "_openrouter_free_limit_reset_at", None)
+        if reset_at is not None and time.time() < reset_at:
+            logger.warning("Fallback skip: %s/%s OpenRouter free-models limit active until %s", fb_provider, fb_model, reset_at)
+            return True
     from agent.fallback_cooldown import _is_entitlement_rejected
     from hermes_cli.chat_catalog import is_known_non_chat_model
     if strict_cooldown and is_known_non_chat_model(fb_model):

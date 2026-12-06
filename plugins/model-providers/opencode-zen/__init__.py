@@ -66,16 +66,36 @@ def _go_usage_limit_scope(body, message: str) -> str | None:
     return None
 
 
-def _classify_go_error(error, *, status_code, message, body=None, **_):
+def _is_go_free_lane_model(model: str | None) -> bool:
+    """Structurally free/cost-0 Go contributor lane: naming convention, not mutable entitlements."""
+    m = (model or "").strip().lower()
+    if not m:
+        return False
+    return (
+        m.endswith("-contributor")
+        or m.endswith(":free")
+        or m.startswith("stealth/")
+        or "/free" in m
+        or m.endswith("-free")
+    )
+
+
+def _classify_go_error(error, *, status_code, message, body=None, model=None, **_):
     """Go answers 429 for two different walls. ``GoUsageLimitError`` is the key's paid
     subscription allowance window (5-hour/weekly/monthly): bench paid subscription routes, but
     keep independently eligible free routes selectable on the same key. "Upstream request failed"
-    is one model's upstream throttle: the key still serves every other model."""
+    is one model's upstream throttle: the key still serves every other model. A generic 429 on a
+    structurally free / cost-0 contributor lane is free-lane exhaustion: bench only that lane and
+    keep paid Go models and Zen PAYG selectable on the same key."""
     if status_code == 429 and "upstream request failed" in message:
         return {"reason": "upstream_rate_limit", "should_fallback": True}
     scope = _go_usage_limit_scope(body or {}, message)
     if scope is not None:
         ctx = {"allowance_scope": scope, "allowance_free_exempt": True}
+        return {"reason": "billing", "retryable": False, "should_rotate_credential": True,
+                "should_fallback": True, "error_context": ctx}
+    if status_code == 429 and _is_go_free_lane_model(model):
+        ctx = {"allowance_scope": "go_free_lane"}
         return {"reason": "billing", "retryable": False, "should_rotate_credential": True,
                 "should_fallback": True, "error_context": ctx}
     return None

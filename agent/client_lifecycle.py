@@ -10,6 +10,7 @@ from contextlib import suppress
 from typing import Any, Optional
 
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
+from agent.auxiliary_client import _client_declares
 from hermes_cli.auth_constants import _decode_jwt_claims
 from hermes_cli.timeouts import get_provider_request_timeout
 from utils import base_url_host_matches, env_float
@@ -88,6 +89,15 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
         # Non-Mantle Bedrock: boto3-chain auth, no OpenAI/Anthropic SDK client to carry over.
         from agent.bedrock_adapter import bind_bedrock_runtime
         bind_bedrock_runtime(agent, fb_base_url, fb_api_mode)
+        return
+    # Native/ACP shims (e.g., OpenCodeFreeClient) declare HERMES_SKIP_TRANSPORT_WRAP and
+    # do not use HTTP API keys. Install them directly without credential handling.
+    if _client_declares(fb_client, "HERMES_SKIP_TRANSPORT_WRAP"):
+        agent.api_key = ""
+        agent.client = fb_client
+        agent._client_kwargs = {"base_url": fb_base_url}
+        if timeout is not None:
+            agent._client_kwargs["timeout"] = timeout
         return
     # The SDK exposes an empty/stale api_key when a rotating source is installed.
     key_provider = vars(fb_client).get("_api_key_provider")
