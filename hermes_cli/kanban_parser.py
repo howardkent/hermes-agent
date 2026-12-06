@@ -321,7 +321,7 @@ _SPECS = [
         _TASK_ID,
         _arg("--existing-pr", metavar="PR_URL", help="Authorise an exact existing PR for this assigned card"),
         _arg("--existing-pr-operation", choices=["qualification", "review", "deployment", "documentation", "reconciliation"],
-             help="Operator-authorised operation for --existing-pr"),
+             help="Operation authorised by the Kanban orchestrator for --existing-pr"),
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),

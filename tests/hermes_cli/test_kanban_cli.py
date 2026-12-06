@@ -152,6 +152,17 @@ def test_kanban_edit_updates_documented_task_fields(kanban_home):
     assert any(event.kind == "reprioritized" for event in events)
 
 
+def test_existing_pr_edit_help_names_the_kanban_orchestrator(capsys):
+    from hermes_cli.kanban_parser import build_parser
+
+    parser = argparse.ArgumentParser()
+    build_parser(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit) as result:
+        parser.parse_args(["kanban", "edit", "--help"])
+    assert result.value.code == 0
+    assert "Operation authorised by the Kanban orchestrator" in " ".join(capsys.readouterr().out.split())
+
+
 def test_worker_link_preserves_foreign_child_rules(kanban_home, monkeypatch):
     with kbc.connect_closing() as conn:
         worker = kb.create_task(conn, title="worker")

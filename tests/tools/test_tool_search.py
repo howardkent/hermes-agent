@@ -81,6 +81,28 @@ class TestConfigParsing:
 
 
 class TestClassification:
+    def test_existing_pr_authorization_is_visible_and_has_a_discoverable_summary(self):
+        from tools.deferral import ToolSearchConfig, assemble_tool_defs
+        from tools.schemas import get_tool_definitions
+        from tools.toolsets import get_toolset
+
+        name = "kanban_authorize_existing_pr"
+        assert name in get_toolset("kanban", include_registry=False)["tools"]
+        native = [
+            row for row in get_tool_definitions(["kanban"], quiet_mode=True, skip_tool_search_assembly=True)
+            if row["function"]["name"] == name
+        ]
+        assert len(native) == 1
+        direct = assemble_tool_defs(native, config=ToolSearchConfig.from_raw({"enabled": "on"}))
+        assert native[0] in direct.tool_defs
+
+        deferred = assemble_tool_defs(
+            native, context_length=32_000,
+            config=ToolSearchConfig.from_raw({"enabled": "on", "defer": [name]}),
+        )
+        search = next(row["function"] for row in deferred.tool_defs if row["function"]["name"] == "tool_search")
+        assert f"{name}: Bind an existing GitHub PR and operation to a downstream Kanban card." in search["description"]
+
     def test_core_tools_never_defer(self):
         """The critical invariant from the OpenClaw report."""
         from tools.deferral import is_deferrable_tool_name
