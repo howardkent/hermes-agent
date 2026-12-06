@@ -902,3 +902,28 @@ def test_external_packet_bytes_and_coordinator_identity():
     from hermes_cli.kanban_pr_acceptance import _external_review_packet_bytes, _review_profile_identity
     assert _external_review_packet_bytes({"z": "é", "a": 1}) == b'{"a":1,"z":"\\u00e9"}'
     assert _review_profile_identity("coordinator") == _review_profile_identity("default") == "default"
+
+
+@pytest.mark.parametrize("profile", [None, "", " \t", 0])
+def test_missing_review_profile_cannot_supply_session_provenance(profile):
+    from hermes_cli.kanban_pr_acceptance import _review_profile_identity, _session_provenance
+
+    assert _review_profile_identity(profile) is None
+    assert _session_provenance(None, "unused", 1, profile, "session-id") is None
+
+
+@pytest.mark.parametrize("extra_byte", [0, 1])
+def test_reviewer_profile_policy_size_limit(monkeypatch, extra_byte):
+    import base64
+    from hermes_cli import kanban_pr_acceptance as gate
+
+    base = "b" * 40
+    payload = b'{"reviewer_profiles":["reviewer"]}'
+    payload = payload.ljust(65_536 + extra_byte, b" ")
+
+    def github(endpoint, *, profile_home):
+        assert endpoint == f"repos/example/repo/contents/.github/peak-kanban-reviewer-profiles.json?ref={base}"
+        return {"encoding": "base64", "content": base64.encodebytes(payload).decode("ascii")}
+
+    monkeypatch.setattr(gate, "_api", github)
+    assert gate._eligible_reviewer_profiles("example/repo", base, None) == (() if extra_byte else ("reviewer",))
