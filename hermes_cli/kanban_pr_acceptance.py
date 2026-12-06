@@ -164,24 +164,25 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None, *, local_ci_evidence: object = None,
                        conn=None, local_acceptance_task_id=None,
-                       local_acceptance_card=None, evidence_task_id=None) -> dict:
+                       local_acceptance_card=None, evidence_task_id=None, native_review=None) -> dict:
     return _collect_acceptance(contract, published_pr, assignee,
                               local_ci_evidence=local_ci_evidence, conn=conn,
                               local_acceptance_task_id=local_acceptance_task_id,
                               local_acceptance_card=local_acceptance_card,
-                              evidence_task_id=evidence_task_id)
+                              evidence_task_id=evidence_task_id, native_review=native_review)
 
 
 def _collect_acceptance(contract: str, published_pr: str | None, assignee: str | None,
                         *, local_ci_evidence: object = None, conn=None,
                         local_acceptance_task_id=None, local_acceptance_card=None,
-                        evidence_task_id=None) -> dict:
+                        evidence_task_id=None, native_review=None, profile_home=None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures or verify infrastructure availability, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
-        profile_home = _assignee_profile_home(assignee)
+        if profile_home is None:
+            profile_home = _assignee_profile_home(assignee)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -220,11 +221,12 @@ def _collect_acceptance(contract: str, published_pr: str | None, assignee: str |
                     required.update((r["context"], r.get("integration_id"))
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+        eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
         if not required:
-            eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
-            return _no_required_receipt(repo, number, receipt, sha, branch,
-                                        local_ci_evidence, profile_home,
-                                        conn=conn, local_acceptance_task_id=eid)
+            return _governed_local_receipt(
+                repo, number, receipt, sha, branch, local_ci_evidence, profile_home,
+                conn=conn, evidence_task_id=eid, native_review=native_review,
+            )
         runs = _check_runs(repo, sha, "latest", profile_home)
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
@@ -259,25 +261,16 @@ def _collect_acceptance(contract: str, published_pr: str | None, assignee: str |
         if (outcomes and len(outage_candidates) == len(outcomes)
                 and not contexts.intersection(s["context"] for s in statuses)):
             outage = _unavailable_checks(repo, sha, required, outage_candidates, profile_home)
+        if outage:
+            return _governed_local_receipt(
+                repo, number, receipt, sha, branch, local_ci_evidence, profile_home,
+                conn=conn, evidence_task_id=eid, native_review=native_review, outage=outage,
+            )
         # Re-read after all pages: old-head successes are never transferable.
-        endpoint = f"repos/{repo}/pulls/{number}"
-        current = _api(endpoint, profile_home=profile_home)
-        basis = None
-        if outage and _current_pr(current, sha, branch):
-            basis = _local_acceptance_basis(repo, number, current, sha, profile_home)
-            if basis and basis["kind"] == "independent_accept":
-                # The review was read against this base revision; recheck before trusting it.
-                recheck = _api(endpoint, profile_home=profile_home)
-                if (recheck["base"].get("sha") != current["base"].get("sha")
-                        or not _default_base(recheck)):
-                    receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-                    return receipt
-                current = recheck
+        current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if not _current_pr(current, sha, branch):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
-        if outage:
-            return _local_receipt(receipt, outage, basis, local_ci_evidence)
         receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
@@ -469,138 +462,62 @@ def _default_base(pr: dict) -> bool:
     return base["ref"] == (base.get("repo") or {}).get("default_branch")
 
 
-def _local_acceptance_basis(repo: str, number: int, pr: dict, sha: str,
-                            profile_home: str | None) -> dict | None:
-    # A merged PR has state="closed" and either merged=true or a non-null merged_at timestamp.
-    # Check merged first (primary field), fall back to merged_at for robustness against
-    # any API response variation where merged might not be exactly boolean True.
-    if pr["state"] == "closed" and (pr.get("merged") is True or pr.get("merged_at")):
-        return {"kind": "merged"}
-    if pr["state"] != "open":
+def _reviewed_pr_base(repo: str, pr: dict, profile_home: str | None) -> str | None:
+    if pr.get("state") == "open":
+        return pr["base"].get("sha")
+    if pr.get("state") != "closed" or pr.get("merged") is not True:
         return None
-    base_sha = pr["base"].get("sha")
-    author = (pr.get("user") or {}).get("id")
-    if not _default_base(pr) or not _SHA.fullmatch(base_sha or "") or not author:
+    merge_sha = pr.get("merge_commit_sha")
+    if not isinstance(merge_sha, str) or not _SHA.fullmatch(merge_sha):
         return None
-    family_policy = _trusted_family_policy(repo, base_sha, profile_home)
-    if family_policy is None:
-        return None
-    author_family = _identity_family(family_policy, user_id=author, login=_pr_author_login(pr))
-    if author_family is None:
-        return None
-    reviews = _api(f"repos/{repo}/pulls/{number}/reviews?per_page=100",
-                   paginate=True, profile_home=profile_home)
-    latest = {}
-    # GitHub returns these in chronological order; comments are not verdicts.
-    for page in reviews:
-        for review in page:
-            if review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and review.get("user"):
-                latest[review["user"]["id"]] = review
-    for reviewer, review in latest.items():
-        if (reviewer != author and review["state"] == "APPROVED" and review["commit_id"] == sha):
-            reviewer_family = _identity_family(family_policy, user_id=reviewer, login=_reviewer_login(review))
-            # Family diversity is preferred but not mandatory for acceptance.
-            # Track families for visibility; unknown or same family does not veto.
-            return {"kind": "independent_accept", "review_id": review["id"], "reviewer_id": reviewer,
-                    "implementer_id": author, "policy_base_sha": base_sha,
-                    "reviewer_family": reviewer_family, "implementer_family": author_family}
-    return None
+    # For a merged PR the current target tip can move independently. The
+    # actual merge/squash result's first parent is the base at integration.
+    commit = _api(f"repos/{repo}/commits/{merge_sha}", profile_home=profile_home)
+    parents = commit.get("parents") or []
+    return parents[0].get("sha") if commit.get("sha") == merge_sha and parents else None
 
 
-def _no_required_receipt(repo: str, number: int, receipt: dict, sha: str, branch: str,
-                         evidence: object, profile_home: str | None, *, conn=None,
-                         local_acceptance_task_id=None, local_acceptance_card=None,
-                         evidence_task_id=None) -> dict:
-    """Empty required set on a PR contract: complete only on an independent
-    exact-head ACCEPT basis plus recorded local evidence, under a distinct
-    classification — never success, never ci_unavailable. Without both, refuse
-    exactly as before (a local-only contract owns non-CI tasks)."""
-    eid = local_acceptance_task_id or local_acceptance_card or evidence_task_id
+def _governed_local_receipt(repo, number, receipt, sha, branch, evidence, profile_home, *,
+                            conn=None, evidence_task_id=None, native_review=None, outage=None):
+    classification = "ci_unavailable" if outage else "no_required_checks"
     endpoint = f"repos/{repo}/pulls/{number}"
     current = _api(endpoint, profile_home=profile_home)
-    # Source evidence from the recorded receipt when the caller did not pass any.
-    if evidence is None and eid and conn is not None:
-        try:
-            row = conn.execute(
-                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
-                "ORDER BY created_at DESC, id DESC LIMIT 1", (eid,)).fetchone()
-            if row and row[0]:
-                parsed = json.loads(row[0])
-                if isinstance(parsed, dict):
-                    evidence = parsed.get("local_ci_evidence")
-        except (ValueError, TypeError, KeyError):
-            pass
-
-    independent_kinds = {"independent_accept", "linked_local_accept_card",
-                        "recorded_local_acceptance", "kanban_independent_review"}
-    basis = None
-    if eid and conn is not None:
-        basis = _native_acceptance_basis(conn, eid, repo, number, sha)
-        # #23: when an explicit evidence task is provided, use its
-        # Kanban-level review verdict if available. Only fall back to live
-        # GitHub basis (merged PR / independent accept review) when NO review
-        # events exist on the evidence task (i.e., it's a local evidence card,
-        # not a review task). This preserves the caller's safeguards when they
-        # explicitly link a review task.
-        if basis is None:
-            basis, has_review_events = _kanban_review_acceptance_basis(conn, eid, repo, number, sha, current=current)
-            if basis is None and not has_review_events and _current_pr(current, sha, branch):
-                # No Kanban review events found — evidence task is a local card,
-                # not a review task. Fall back to GitHub basis.
-                basis = _local_acceptance_basis(repo, number, current, sha, profile_home)
-        # If has_review_events=True but basis=None, safeguards rejected the review;
-        # do NOT fall back to GitHub basis.
-    else:
-        basis = _local_acceptance_basis(repo, number, current, sha, profile_home) \
-            if _current_pr(current, sha, branch) else None
-
-    # Base stability recheck for any independent basis.
-    if basis is not None and basis.get("kind") in independent_kinds:
-        if not _current_pr(current, sha, branch):
-            receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
-            return receipt
-        # Recorded base sha must still match the PR's current base.
-        recorded_base = basis.get("policy_base_sha")
-        if isinstance(recorded_base, str) and recorded_base != current.get("base", {}).get("sha"):
-            receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-            return receipt
-        try:
-            recheck = _api(endpoint, profile_home=profile_home)
-        except _GateAuthError as exc:
-            receipt.update(classification="auth", detail=f"GitHub refused the acceptance read ({exc}).")
-            return receipt
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
-            receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete.")
-            return receipt
-        if (recheck.get("base", {}).get("sha") != current.get("base", {}).get("sha")
-                or not _default_base(recheck)):
-            receipt.update(classification="stale", detail="PR base changed while collecting review evidence; retry.")
-            return receipt
-        current = recheck
     if not _current_pr(current, sha, branch):
-        receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
+        receipt.update(classification="stale", detail="PR head or target changed while collecting evidence.")
         return receipt
-    if basis is not None and _validated_no_required_evidence(evidence, sha) is not None:
-        # Preserve compatibility alias for the basis kind.
-        if isinstance(basis, dict) and basis.get("kind") in {"independent_accept"} and eid:
-            basis = dict(basis)
-            basis["kind"] = "linked_local_accept_card"
-        return _local_receipt(receipt, {}, basis, evidence, classification="no_required_checks")
-    receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-    return receipt
+    base = _reviewed_pr_base(repo, current, profile_home)
+    basis = _kanban_review_acceptance_basis(
+        conn, evidence_task_id, receipt["pr_url"], sha, base, native_review=native_review,
+    )
+    if basis is not None:
+        recheck = _api(endpoint, profile_home=profile_home)
+        if (not _current_pr(recheck, sha, branch)
+                or current["state"] != recheck["state"]
+                or _reviewed_pr_base(repo, recheck, profile_home) != base):
+            receipt.update(classification="stale", detail="PR base changed while collecting review evidence.")
+            return receipt
+    if evidence is None and basis is not None and evidence_task_id:
+        for row in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' ORDER BY id DESC LIMIT 1",
+            (evidence_task_id,),
+        ):
+            prior = _review_payload(row["payload"])
+            if prior.get("acceptance_basis") == basis:
+                evidence = prior.get("local_ci_evidence")
+    return _local_receipt(receipt, outage or {}, basis, evidence, classification=classification)
 
 
 def _local_receipt(receipt: dict, outage: dict, basis: dict | None, evidence: object,
                    *, classification: str = "ci_unavailable") -> dict:
     if classification == "no_required_checks":
-        unbased = ("No repository-required checks are configured; a merge or independent exact-head ACCEPT "
+        unbased = ("No repository-required checks are configured; independent exact-head ACCEPT "
                    "is required, or use a local-only contract for non-CI tasks.")
         unevidenced = ("No repository-required checks are configured; complete local evidence for the exact head "
                        "is required, or use a local-only contract for non-CI tasks.")
-        accepted = ("No repository-required checks are configured; accepted on a merge or independent exact-head "
+        accepted = ("No repository-required checks are configured; accepted on independent exact-head "
                     "ACCEPT with recorded equivalent local verification, not hosted CI success.")
     else:
-        unbased = "Hosted CI did not start; a merge or independent exact-head ACCEPT is required."
+        unbased = "Hosted CI did not start; independent exact-head ACCEPT is required."
         unevidenced = "Hosted CI did not start; complete local evidence for every required check is required."
         accepted = "Hosted CI did not start; accepted with recorded equivalent local verification, not hosted CI success."
     receipt["classification"] = classification
@@ -696,237 +613,75 @@ def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
 
 
-def _native_acceptance_basis(conn, evidence_task_id, repo, number, sha):
-    """Read an explicitly referenced task's latest ``pr_acceptance`` receipt and
-    derive an independent acceptance basis from it (no task_links scan)."""
-    if not evidence_task_id:
-        return None
-    row = conn.execute(
-        "SELECT id, status, completion_contract FROM tasks WHERE id=?", (evidence_task_id,)
-    ).fetchone()
-    if row is None or row["status"] != "done":
-        return None
-    ev = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
-        "ORDER BY created_at DESC, id DESC LIMIT 1", (evidence_task_id,)
-    ).fetchone()
-    if not ev or not ev[0]:
-        return None
+def _review_payload(raw):
     try:
-        payload = json.loads(ev[0])
+        value = json.loads(raw)
     except (ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("ok") is not True:
-        return None
-    if payload.get("classification") != "no_required_checks":
-        return None
-    expected_pr = f"https://github.com/{repo}/pull/{number}"
-    if payload.get("pr_url") != expected_pr:
-        return None
-    if payload.get("head_sha") != sha:
-        return None
-    basis = payload.get("acceptance_basis")
-    if not isinstance(basis, dict):
-        return None
-    kind = basis.get("kind")
-    if kind not in {"independent_accept", "linked_local_accept_card",
-                    "recorded_local_acceptance", "kanban_independent_review"}:
-        return None
-    reviewer_id = basis.get("reviewer_id")
-    implementer_id = basis.get("implementer_id")
-    if type(reviewer_id) is not int or type(implementer_id) is not int:
-        return None
-    if reviewer_id == implementer_id:
-        return None
-    base_sha = basis.get("policy_base_sha")
-    if not (isinstance(base_sha, str) and _SHA.fullmatch(base_sha)):
-        return None
-    # Family diversity is preferred but not mandatory for acceptance.
-    # Track families for visibility; unknown or same family does not veto.
-    reviewer_family = _normalize_family(basis.get("reviewer_family"))
-    author_family = _normalize_family(basis.get("author_family", basis.get("implementer_family")))
-    evidence = payload.get("local_ci_evidence")
-    if _validated_no_required_evidence(evidence, sha) is None:
-        return None
-    result = dict(basis)
-    result["kind"] = "linked_local_accept_card"
-    result["reviewer_id"] = reviewer_id
-    result["implementer_id"] = implementer_id
-    result["policy_base_sha"] = base_sha
-    result["reviewer_family"] = reviewer_family
-    result["implementer_family"] = author_family
-    return result
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
-def _kanban_review_acceptance_basis(conn, evidence_task_id, repo, number, sha, *, current=None):
-    """Independent Kanban review verdict for the exact PR head (#23).
+def _review_artifact(metadata):
+    artifact = metadata.get("review_artifact") if isinstance(metadata, dict) else None
+    if not isinstance(artifact, dict):
+        return None
+    url, head, base = (artifact.get(key) for key in ("pr_url", "head_sha", "base_sha"))
+    if (not isinstance(url, str) or not _PR.fullmatch(url)
+            or any(not isinstance(sha, str) or not _SHA.fullmatch(sha) for sha in (head, base))):
+        return None
+    return {"pr_url": url, "head_sha": head, "base_sha": base}
 
-    Scans linked Kanban tasks (via task_links in either direction) for a review
-    handoff whose reviewer != implementer and whose recorded verdict is an
-    approval at the exact PR head SHA. A subsequent changes_requested on the same
-    review task invalidates the approval. Preserves safeguards: exact-head
-    binding, reviewer != implementer, and base-stability recheck via the caller.
 
-    Returns (basis_dict | None, has_review_events: bool).
-    has_review_events=True means review events were found but all were rejected
-    by safeguards; the caller should NOT fall back to GitHub basis.
-    has_review_events=False means no review events were found; caller may fall back.
-    """
-    if not evidence_task_id or conn is None:
-        return None, False
-    expected_pr = f"https://github.com/{repo}/pull/{number}"
-
-    def _stable_int(name: str) -> int:
-        # Stable synthetic positive int for profile-name identities; preserves the
-        # reviewer!=implementer safeguard while supporting Kanban profile names.
-        return (int.from_bytes(name.encode("utf-8", "ignore")[:8].ljust(8, b"\0"), "big") % 2_000_000_000) + 1
-
-    def _row_payload(row):
-        try:
-            payload = json.loads(row["payload"]) if row["payload"] else None
-        except (ValueError, TypeError):
-            return None
-        return payload if isinstance(payload, dict) else None
-
-    # Resolve PR base SHA for base-stability guard (best effort; caller rechecks).
-    pr_base_sha = None
-    if isinstance(current, dict):
-        pr_base_sha = ((current.get("base") or {}).get("sha"))
-
-    linked = conn.execute(
-        "SELECT DISTINCT CASE WHEN child_id=? THEN parent_id ELSE child_id END AS other_id "
-        "FROM task_links WHERE child_id=? OR parent_id=?",
-        (evidence_task_id, evidence_task_id, evidence_task_id),
+def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *, native_review=None):
+    selected = evidence_task_id or (native_review or {}).get("task_id")
+    if conn is None or not selected or not isinstance(base, str) or not _SHA.fullmatch(base):
+        return None
+    artifact = {"pr_url": url, "head_sha": head, "base_sha": base}
+    events = conn.execute(
+        "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind IN "
+        "('review_requested','changes_requested','review_reopened','claimed','completed') ORDER BY id DESC",
+        (selected,),
     ).fetchall()
-    candidates = [r["other_id"] for r in linked if r["other_id"] and r["other_id"] != evidence_task_id]
-    # Also include the evidence task itself (some callers pass the review task id).
-    if evidence_task_id not in candidates:
-        candidates.append(evidence_task_id)
-
-    has_review_events = False
-    for review_task_id in candidates:
-        rows = conn.execute(
-            "SELECT kind, payload, created_at, id FROM task_events "
-            "WHERE task_id=? AND kind IN ('review_requested','changes_requested','completed','pr_acceptance') "
-            "ORDER BY created_at DESC, id DESC",
-            (review_task_id,),
-        ).fetchall()
-        if not rows:
-            continue
-        # Only count as review events if they contain review-specific data
-        # (verdict, approved, review_verdict, or pr_acceptance with classification)
-        for row in rows:
-            payload = _row_payload(row)
-            if payload is None:
-                continue
-            kind = row["kind"]
-            verdict = str(payload.get("verdict") or payload.get("review_verdict") or "").lower()
-            is_review_event = (
-                kind in {"review_requested", "changes_requested"}
-                or verdict in {"approved", "accept", "accepted", "pass"}
-                or payload.get("approved") is True
-                or (kind == "pr_acceptance" and payload.get("ok") is True
-                    and payload.get("classification") in {"no_required_checks", "ci_unavailable"})
-            )
-            if is_review_event:
-                has_review_events = True
-                break
-        if not has_review_events:
-            continue
-
-        latest_review_req = None
-        approved = False
-        approved_basis = None
-        invalidated = False
-        for row in rows:
-            payload = _row_payload(row)
-            if payload is None:
-                continue
-            kind = row["kind"]
-            basis = payload.get("acceptance_basis") if isinstance(payload.get("acceptance_basis"), dict) else {}
-            pr_url = payload.get("pr_url") or basis.get("pr_url")
-            head_sha = payload.get("head_sha") or basis.get("head_sha")
-            # Ignore records explicitly bound to a different PR/head when they declare one.
-            if pr_url is not None and pr_url != expected_pr:
-                continue
-            if head_sha is not None and head_sha != sha:
-                # A newer event for a different head on same task means stale; keep scanning older.
-                continue
-
-            if kind == "changes_requested":
-                invalidated = True
-                break
-            if kind == "review_requested" and latest_review_req is None:
-                latest_review_req = payload
-
-            verdict = str(payload.get("verdict") or payload.get("review_verdict") or "").lower()
-            is_approved = (
-                verdict in {"approved", "accept", "accepted", "pass"}
-                or payload.get("approved") is True
-                or (kind == "pr_acceptance" and payload.get("ok") is True
-                    and payload.get("classification") in {"no_required_checks", "ci_unavailable"})
-            )
-            if not is_approved:
-                continue
-
-            if latest_review_req is None:
-                rr_row = conn.execute(
-                    "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested' "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1",
-                    (review_task_id,),
-                ).fetchone()
-                if rr_row:
-                    latest_review_req = _row_payload(rr_row)
-
-            reviewer = payload.get("reviewer") or basis.get("reviewer") or (latest_review_req or {}).get("reviewer")
-            implementer = payload.get("implementer") or basis.get("implementer") or (latest_review_req or {}).get("implementer")
-            if not (isinstance(reviewer, str) and reviewer.strip() and isinstance(implementer, str) and implementer.strip()):
-                continue
-            reviewer = reviewer.strip()
-            implementer = implementer.strip()
-            if reviewer == implementer:
-                continue
-
-            # Read reviewer/implementer IDs from event payload (not acceptance_basis).
-            reviewer_id = payload.get("reviewer_id") if isinstance(payload.get("reviewer_id"), int) else _stable_int(reviewer)
-            implementer_id = payload.get("implementer_id") if isinstance(payload.get("implementer_id"), int) else _stable_int(implementer)
-            if reviewer_id == implementer_id:
-                continue
-
-            policy_base_sha = payload.get("policy_base_sha") or basis.get("policy_base_sha") or pr_base_sha
-            # Exact-head evidence is required: either the event binds head_sha or
-            # the review request binds it and the approval doesn't contradict it.
-            if head_sha is None and isinstance(latest_review_req, dict):
-                head_sha = latest_review_req.get("head_sha")
-            if head_sha != sha:
-                continue
-
-            approved_basis = {
-                "kind": "kanban_independent_review",
-                "review_task_id": review_task_id,
-                "reviewer": reviewer,
-                "implementer": implementer,
-                "reviewer_id": reviewer_id,
-                "implementer_id": implementer_id,
-                "policy_base_sha": policy_base_sha if isinstance(policy_base_sha, str) and _SHA.fullmatch(policy_base_sha) else None,
-                "reviewer_family": _normalize_family(payload.get("reviewer_family") or basis.get("reviewer_family")),
-                "implementer_family": _normalize_family(payload.get("implementer_family") or basis.get("implementer_family") or payload.get("author_family")),
-                "pr_url": expected_pr,
-                "head_sha": sha,
-            }
-            approved = True
-            break
-
-        if invalidated or not approved or not isinstance(approved_basis, dict):
-            continue
-        # Require PR base to be known and stable enough for caller's recheck; if
-        # policy_base_sha is missing, use current PR base.
-        if not isinstance(approved_basis.get("policy_base_sha"), str):
-            if isinstance(pr_base_sha, str) and _SHA.fullmatch(pr_base_sha):
-                approved_basis["policy_base_sha"] = pr_base_sha
-            else:
-                continue
-        return approved_basis, True
-    return None, has_review_events
+    if not events:
+        return None
+    current = native_review if (native_review or {}).get("task_id") == selected else None
+    if current is None:
+        last = events[0]
+        if last["kind"] != "completed":
+            return None
+        current = {**_review_payload(last["payload"]), "run_id": last["run_id"]}
+        events = events[1:]
+    if (current.get("review_verdict") != "ACCEPT" or current.get("review_artifact") != artifact
+            or not current.get("worker_session_id") or not current.get("run_id")):
+        return None
+    if len(events) < 2:
+        return None
+    claim, request = events[:2]
+    # Restrict the verdict to the latest actual review claim and its native
+    # handoff. Both requests and corrections break the previous review cycle.
+    if (claim["kind"] != "claimed" or claim["run_id"] != current["run_id"]
+            or _review_payload(claim["payload"]).get("source_status") != "review"
+            or request["kind"] != "review_requested"
+            or not request["run_id"] or request["run_id"] == claim["run_id"]):
+        return None
+    requested = _review_payload(request["payload"])
+    producer, reviewer = requested.get("implementer"), requested.get("reviewer")
+    source_session = requested.get("worker_session_id")
+    if (requested.get("review_artifact") != artifact or not source_session
+            or source_session == current["worker_session_id"] or not producer or not reviewer
+            or producer == reviewer):
+        return None
+    runs = {r["id"]: r for r in conn.execute(
+        "SELECT id,profile,outcome FROM task_runs WHERE task_id=? AND id IN (?,?)",
+        (selected, request["run_id"], claim["run_id"]),
+    )}
+    source, reviewed = runs.get(request["run_id"]), runs.get(claim["run_id"])
+    if (source is None or source["profile"] != producer or source["outcome"] != "review_requested"
+            or reviewed is None or reviewed["profile"] != reviewer):
+        return None
+    return {
+        "kind": "kanban_independent_review", "review_task_id": selected,
+        "request_event_id": request["id"], "review_run_id": claim["run_id"],
+        "implementer_session_id": source_session, "reviewer_session_id": current["worker_session_id"],
+        "pr_url": url, "head_sha": head, "policy_base_sha": base,
+    }
