@@ -38,6 +38,7 @@ _PRE_RUN_FAILURES = {
 # stays fail-closed (#149143).
 _PLAN_GATE_MESSAGE = "Upgrade to GitHub Pro or make this repository public"
 _FAMILY_POLICY_PATH = ".github/peak-ci-review-families.json"
+_REVIEWER_POLICY_MAX_BYTES = 65_536
 _UNKNOWN_FAMILIES = {"", "unknown", "unspecified", "none", "null", "n/a", "na"}
 
 
@@ -679,9 +680,16 @@ def _eligible_reviewer_profiles(repo, base, profile_home):
         raise
     if not isinstance(response, dict) or response.get("encoding") != "base64":
         return ()
+    content = response.get("content")
+    # Allow GitHub's base64 line wrapping while bounding work before decoding.
+    if not isinstance(content, str) or len(content) > 96 * 1024:
+        return ()
     try:
-        policy = json.loads(base64.b64decode(response["content"], validate=False))
-    except (KeyError, TypeError, ValueError):
+        payload = base64.b64decode("".join(content.split()), validate=True)
+        if len(payload) > _REVIEWER_POLICY_MAX_BYTES:
+            return ()
+        policy = json.loads(payload)
+    except (ValueError, RecursionError):
         return ()
     profiles = policy.get("reviewer_profiles") if isinstance(policy, dict) else None
     if not isinstance(profiles, list) or not profiles or any(
@@ -773,15 +781,19 @@ def _run(conn, task_id, run_id):
     ).fetchone()
 
 
-def _review_profile_identity(profile):
+def _review_profile_identity(profile) -> str | None:
     from hermes_cli.profiles import normalize_profile_name
 
-    name = normalize_profile_name(profile)
+    try:
+        name = normalize_profile_name(profile)
+    except ValueError:
+        return None
     return "default" if name == "coordinator" else name
 
 
 def _session_provenance(conn, task_id, run_id, profile, session):
-    if not isinstance(session, str) or not session.strip():
+    identity = _review_profile_identity(profile)
+    if identity is None or not isinstance(session, str) or not session.strip():
         return None
     row = conn.execute(
         "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
@@ -798,7 +810,7 @@ def _session_provenance(conn, task_id, run_id, profile, session):
         return admitted
     from persistence_assembly import open_persistence_reader
     try:
-        with open_persistence_reader(_review_profile_identity(profile), patience_s=1) as state:
+        with open_persistence_reader(identity, patience_s=1) as state:
             chain = state.lineage.chain(admitted)
             return admitted if session in chain else None
     except Exception:
