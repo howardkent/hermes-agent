@@ -57,7 +57,7 @@ def mark_fallback_chain_exhausted(result: dict[str, Any], agent: Any) -> dict[st
     primary-only failure or a skipped chain as an attempted fallback exhaustion.
     """
     chain = getattr(agent, "_fallback_chain", None) or ()
-    if (chain and getattr(agent, "_provider_fallback_active", False)
+    if (result.get("failure_retryable") and chain and getattr(agent, "_provider_fallback_active", False)
             and getattr(agent, "_fallback_index", 0) >= len(chain)):
         result["turn_exit_reason"] = "fallback_chain_exhausted"
         result["final_response"] = (

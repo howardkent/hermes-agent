@@ -164,6 +164,8 @@ def _run_long_cascade(failure="rate_limit", *, tool_first=False, exhausted=False
          "base_url": "https://open.bigmodel.cn/api/coding/paas/v4"}
         for i in range(5)
     ]
+    if failure == "mixed":
+        chain[0].update(provider="opencode-free-acp", base_url="acp://opencode-free")
     agent = _make_agent_with_fallback(chain)
     agent._api_max_retries = 1
     agent._unavailable_fallback_keys = {
@@ -184,6 +186,12 @@ def _run_long_cascade(failure="rate_limit", *, tool_first=False, exhausted=False
             return SimpleNamespace(choices=[choice], model=agent.model, usage=None)
         if agent.model != "glm-fallback-4" or exhausted:
             if failure == "mixed":
+                if agent.model == "glm-fallback-0":
+                    error = RateLimitError()
+                    message = "OpenCode ACP: provider.free-limit retryAfterMs=44336000"
+                    error.args = (message,)
+                    error.body = {"error": {"message": message}}
+                    raise error
                 if agent.model == "glm-fallback-1":
                     raise ConnectionError("stream aborted before completion")
                 if agent.model == "glm-fallback-2":
@@ -235,6 +243,8 @@ def test_production_mixed_failure_sequence_reaches_healthy_route():
     assert [model for _, model, _ in calls] == [
         "glm-5.1", *(f"glm-fallback-{i}" for i in range(5)),
     ]
+    assert calls[1][0] == "opencode-free-acp"
+    assert agent._acp_free_limit_reset_at > 0
     assert agent._fallback_index == 5
 
 
@@ -274,3 +284,12 @@ def test_tool_result_survives_rebuilt_requests_without_reexecution():
 
 
 # Defensive: pure-timeout cycle without 429 still works
+
+
+def test_terminal_nonretryable_failure_keeps_its_classification():
+    from agent.turn_failure_copy import mark_fallback_chain_exhausted, stamp_failure
+    agent = SimpleNamespace(_fallback_chain=[object()], _fallback_index=1, _provider_fallback_active=True)
+    result = stamp_failure({"final_response": "Provider authentication failed."}, "auth", False)
+    assert mark_fallback_chain_exhausted(result, agent) == {
+        "final_response": "Provider authentication failed.", "failure_reason": "auth", "failure_retryable": False,
+    }

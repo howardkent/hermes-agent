@@ -126,6 +126,7 @@ def _apply_fallback(
     agent, *, restart_count: int = 0, fallback_hop_count: int = 0,
     max_fallback_restarts: int = 4, index: int = 0, response=None, rebuild: bool = True,
 ):
+    agent._fallback_index = index
     _retry = TurnRetryState()
     if rebuild:
         _retry.restart_with_rebuilt_messages = True
