@@ -469,7 +469,12 @@ def _reviewed_pr_base(repo: str, pr: dict, profile_home: str | None) -> str | No
         # canonical branch ref and re-read it after collecting the review.
         branch = quote(pr["base"]["ref"], safe="/")
         ref = _api(f"repos/{repo}/git/ref/heads/{branch}", profile_home=profile_home)
-        return ref.get("object", {}).get("sha")
+        # A deleted ref can return prefix matches, even when one result
+        # looks similar. Only an exact current branch object is evidence.
+        if not isinstance(ref, dict) or ref.get("ref") != f"refs/heads/{pr['base']['ref']}":
+            return None
+        target = ref.get("object")
+        return target.get("sha") if isinstance(target, dict) else None
     if pr.get("state") != "closed" or pr.get("merged") is not True:
         return None
     merge_sha = pr.get("merge_commit_sha")
@@ -478,8 +483,20 @@ def _reviewed_pr_base(repo: str, pr: dict, profile_home: str | None) -> str | No
     # For a merged PR the current target tip can move independently. The
     # actual merge/squash result's first parent is the base at integration.
     commit = _api(f"repos/{repo}/commits/{merge_sha}", profile_home=profile_home)
-    parents = commit.get("parents") or []
-    return parents[0].get("sha") if commit.get("sha") == merge_sha and parents else None
+    if not isinstance(commit, dict) or commit.get("sha") != merge_sha:
+        return None
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or not 1 <= len(parents) <= 2:
+        return None
+    if any(not isinstance(parent, dict) or not isinstance(parent.get("sha"), str)
+           or not _SHA.fullmatch(parent["sha"]) for parent in parents):
+        return None
+    if len(parents) == 2 and parents[1]["sha"] != pr["head"]["sha"]:
+        return None
+    # For squash or a single-commit rebase the first parent is the
+    # integration base. A multi-commit rebase can only pass if its actual
+    # first parent here matches the independently recorded historical base.
+    return parents[0]["sha"]
 
 
 def _governed_local_receipt(repo, number, receipt, sha, branch, evidence, profile_home, *,
@@ -491,8 +508,12 @@ def _governed_local_receipt(repo, number, receipt, sha, branch, evidence, profil
         receipt.update(classification="stale", detail="PR head or default target changed while collecting evidence.")
         return receipt
     base = _reviewed_pr_base(repo, current, profile_home)
+    profiles = _eligible_reviewer_profiles(repo, base, profile_home) if (
+        isinstance(base, str) and _SHA.fullmatch(base) and (evidence_task_id or native_review)
+    ) else ()
     basis = _kanban_review_acceptance_basis(
         conn, evidence_task_id, receipt["pr_url"], sha, base, native_review=native_review,
+        eligible_profiles=profiles,
     )
     prior = _latest_local_receipt(conn, evidence_task_id)
     external = (evidence or {}).get("external_review") if isinstance(evidence, dict) else None
@@ -536,7 +557,7 @@ def _local_receipt(receipt: dict, outage: dict, basis: dict | None, evidence: ob
         unevidenced = "Hosted CI did not start; complete local evidence for every required check is required."
         accepted = "Hosted CI did not start; accepted with recorded equivalent local verification, not hosted CI success."
     receipt["classification"] = classification
-    receipt["recovery"] = "Record equivalent exact-head local evidence and the eligible acceptance basis, then retry completion."
+    receipt["recovery"] = "Record equivalent exact-head local checks and eligible independent ACCEPT, then retry. For native review, use review_artifact (pr_url, head_sha, base_sha), review_verdict=ACCEPT and, for a standalone card, review_producer_task_id."
     for check in receipt["checks"]:
         check.update(outage[check["id"]], classification="ci_unavailable")
     if not basis:
@@ -647,6 +668,30 @@ def _review_artifact(metadata):
     return {"pr_url": url, "head_sha": head, "base_sha": base}
 
 
+def _eligible_reviewer_profiles(repo, base, profile_home):
+    """Read the native reviewer policy pinned to the repository's trusted base."""
+    endpoint = f"repos/{repo}/contents/.github/peak-kanban-reviewer-profiles.json?ref={quote(base, safe='')}"
+    try:
+        response = _api(endpoint, profile_home=profile_home)
+    except _GateAuthError as exc:
+        if exc.status == 404:
+            return ("reviewer",)
+        raise
+    if not isinstance(response, dict) or response.get("encoding") != "base64":
+        return ()
+    try:
+        policy = json.loads(base64.b64decode(response["content"], validate=False))
+    except (KeyError, TypeError, ValueError):
+        return ()
+    profiles = policy.get("reviewer_profiles") if isinstance(policy, dict) else None
+    if not isinstance(profiles, list) or not profiles or any(
+        not isinstance(profile, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", profile)
+        or profile in {"coordinator", "default"} for profile in profiles
+    ):
+        return ()
+    return tuple(sorted(set(profiles)))
+
+
 def _github_review_basis(repo, number, pr, sha, base_sha, profile_home):
     if not isinstance(base_sha, str):
         return None
@@ -667,9 +712,16 @@ def _github_review_basis(repo, number, pr, sha, base_sha, profile_home):
         for review in page:
             if review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and review.get("user"):
                 latest[review["user"]["id"]] = review
-    for reviewer, review in latest.items():
-        if (reviewer != author and review["state"] == "APPROVED" and review["commit_id"] == sha
-                and review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}):
+    eligible = {
+        uid: review for uid, review in latest.items()
+        if uid != author and review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+    }
+    # A current, undisposed request for changes from an eligible reviewer
+    # cannot be outvoted by another reviewer's approval.
+    if any(review["state"] == "CHANGES_REQUESTED" for review in eligible.values()):
+        return None
+    for reviewer, review in eligible.items():
+        if review["state"] == "APPROVED" and review.get("commit_id") == sha:
             reviewer_family = _identity_family(family_policy, user_id=reviewer, login=_reviewer_login(review))
             # Family diversity is preferred but not mandatory for acceptance.
             # Track families for visibility; unknown or same family does not veto.
@@ -721,6 +773,13 @@ def _run(conn, task_id, run_id):
     ).fetchone()
 
 
+def _review_profile_identity(profile):
+    from hermes_cli.profiles import normalize_profile_name
+
+    name = normalize_profile_name(profile)
+    return "default" if name == "coordinator" else name
+
+
 def _session_provenance(conn, task_id, run_id, profile, session):
     if not isinstance(session, str) or not session.strip():
         return None
@@ -739,7 +798,7 @@ def _session_provenance(conn, task_id, run_id, profile, session):
         return admitted
     from persistence_assembly import open_persistence_reader
     try:
-        with open_persistence_reader(profile, patience_s=1) as state:
+        with open_persistence_reader(_review_profile_identity(profile), patience_s=1) as state:
             chain = state.lineage.chain(admitted)
             return admitted if session in chain else None
     except Exception:
@@ -774,7 +833,8 @@ def _latest_producer(conn, producer_id, artifact):
     return None
 
 
-def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *, native_review=None):
+def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *,
+                                    native_review=None, eligible_profiles=("reviewer",)):
     selected = evidence_task_id or (native_review or {}).get("task_id")
     if conn is None or not selected or not isinstance(base, str) or not _SHA.fullmatch(base):
         return None
@@ -801,7 +861,7 @@ def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *, 
     # The normal PEAK reviewer identity is a native, admitted reviewer-role
     # run. Independent operator-authorised sessions use the signed path below.
     if (claim["kind"] != "claimed" or claim["run_id"] != run_id or reviewer is None
-            or reviewer["profile"] != "reviewer"
+            or _review_profile_identity(reviewer["profile"]) not in eligible_profiles
             or reviewer["outcome"] != ("completed" if completed else None)):
         return None
     reviewer_session = _session_provenance(
@@ -825,12 +885,13 @@ def _kanban_review_acceptance_basis(conn, evidence_task_id, url, head, base, *, 
         producer = _latest_producer(conn, producer_id, artifact)
     else:
         return None
-    if (producer is None or producer[0] == reviewer["profile"] or producer[1] == reviewer_session
+    if (producer is None or _review_profile_identity(producer[0]) == _review_profile_identity(reviewer["profile"]) or producer[1] == reviewer_session
             or producer[2] >= claim["id"]
             or (lane == "ready" and boundary is not None and producer[2] <= boundary["id"])):
         return None
     return {
         "kind": "kanban_independent_review", "review_task_id": selected,
+        "eligible_reviewer_profiles": list(eligible_profiles),
         "producer_task_id": producer_id, "request_event_id": producer[2], "review_run_id": run_id,
         "implementer_session_id": producer[1], "reviewer_session_id": reviewer_session,
         "pr_url": url, "head_sha": head, "policy_base_sha": base,
@@ -850,7 +911,13 @@ def _external_context_current(conn, task_id, basis):
         "pr_url": basis["pr_url"], "head_sha": basis["head_sha"], "base_sha": basis["policy_base_sha"],
     })
     return bool(producer and producer[1:] == (basis["implementer_session_id"], basis["request_event_id"])
-                and producer[1] != basis["reviewer_session_id"])
+                and producer[1] != basis["reviewer_session_id"]
+                and producer[2] < events[0]["id"])
+
+
+def _external_review_packet_bytes(packet: dict) -> bytes:
+    """Sorted compact JSON, with non-ASCII characters escaped and no final newline."""
+    return json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
 def _external_review_basis(conn, task_id, repo, url, head, base, external, profile_home):
@@ -881,7 +948,7 @@ def _external_review_basis(conn, task_id, repo, url, head, base, external, profi
         signers = base64.b64decode(policy["content"])
         if policy.get("encoding") != "base64" or not signers or len(signers) > 65536:
             return None
-        payload = json.dumps(packet, sort_keys=True, separators=(",", ":")).encode()
+        payload = _external_review_packet_bytes(packet)
         with TemporaryDirectory(prefix="hermes-review-") as tmp:
             allowed, signed = Path(tmp) / "allowed_signers", Path(tmp) / "signature"
             allowed.write_bytes(signers)

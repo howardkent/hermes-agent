@@ -1,6 +1,8 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
+import sqlite3
+
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import (
     _PR, _SHA, _collect_acceptance, _external_context_current, _kanban_review_acceptance_basis, _native_review_present,
@@ -74,6 +76,7 @@ def _review_still_current(conn, receipt, *, native_review=None):
     return basis == _kanban_review_acceptance_basis(
         conn, basis["review_task_id"], basis["pr_url"], basis["head_sha"],
         basis["policy_base_sha"], native_review=native_review,
+        eligible_profiles=tuple(basis["eligible_reviewer_profiles"]),
     )
 
 
@@ -92,6 +95,7 @@ def record_local_acceptance(conn, task_id, *, pr_url, head_sha, local_ci_evidenc
 
     receipt = {"ok": False, "classification": "missing", "head_sha": head_sha,
                "pr_url": pr_url, "checks": []}
+    snapshot = _snapshot(conn, task_id)
     row = conn.execute("SELECT completion_contract, assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
     if row is None:
         receipt["detail"] = "Evidence task not found."
@@ -112,9 +116,12 @@ def record_local_acceptance(conn, task_id, *, pr_url, head_sha, local_ci_evidenc
         if receipt["ok"]:
             receipt.update(ok=False, classification="stale", detail="Local evidence does not match current acceptance.")
         return receipt
-    with write_txn(conn):
-        if not _review_still_current(conn, receipt):
-            _mark_superseded(receipt)
-        else:
-            _append_event(conn, task_id, "pr_acceptance", receipt)
+    try:
+        with write_txn(conn):
+            if _snapshot(conn, task_id) != snapshot or not _review_still_current(conn, receipt):
+                _mark_superseded(receipt)
+            else:
+                _append_event(conn, task_id, "pr_acceptance", receipt)
+    except sqlite3.Error:
+        receipt.update(ok=False, classification="infra", detail="Could not persist local acceptance.")
     return receipt

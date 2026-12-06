@@ -120,6 +120,8 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
                 "\"findings\": [...]}. Surfaced to downstream "
                 "workers alongside ``summary``."
+                " Governed PR reviews use review_artifact with exact pr_url, head_sha and base_sha, "
+                "plus review_verdict=ACCEPT. Standalone review cards also specify review_producer_task_id."
         )),
         "result": _prop("string", (
                 "Short result log line (legacy field, maps to "
@@ -247,7 +249,8 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
             "type": "object",
             "description": (
                 "Optional structured handoff facts for the reviewer, such "
-                "as changed_files, tests_run, commit, or decisions."
+                "as changed_files, tests_run, commit, or decisions. Governed PR handoffs include "
+                "review_artifact with the exact pr_url, head_sha and base_sha."
             ),
             "additionalProperties": True,
         },

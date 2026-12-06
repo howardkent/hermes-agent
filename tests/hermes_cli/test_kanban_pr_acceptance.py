@@ -55,7 +55,8 @@ def github(tmp_path, monkeypatch):
                 value = {"encoding": "base64", "content": base64.b64encode(signers.encode()).decode()}
             elif self.path == "/repos/acme/repo/git/ref/heads/main":
                 bases = state.get("base_ref_sequence")
-                value = {"object": {"sha": bases.pop(0) if bases else state.get("base_ref", "c" * 40)}}
+                value = state.get("branch_ref_response", {"ref": "refs/heads/main", "object": {
+                    "sha": bases.pop(0) if bases else state.get("base_ref", "c" * 40)}})
             elif "/rules/branches/" in self.path:
                 value = [[]]
             elif self.path.endswith(("/check-runs/42/annotations?per_page=100",
@@ -819,7 +820,7 @@ def test_signed_external_packet_verifies_and_is_bound_to_evidence_card(github, t
         packet = {"review_task_id": review, "review_card_event_id": event_id(review, "completed"),
                   "producer_task_id": source, "request_event_id": event_id(source, "review_requested"),
                   "implementer_session_id": "producer", "reviewer_session_id": "external-session",
-                  "reviewer_client": "Antigravity", "review_artifact": artifact, "review_verdict": "ACCEPT"}
+                  "reviewer_client": "Antigravity – révision", "review_artifact": artifact, "review_verdict": "ACCEPT"}
         key = tmp_path / "operator"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
         data = tmp_path / "packet.json"
@@ -842,6 +843,12 @@ def test_signed_external_packet_verifies_and_is_bound_to_evidence_card(github, t
             "--head-sha", github["head"], "--local-ci-evidence-file", str(evidence_path),
         ])
         assert kanban.kanban_command(args) == 0
+        import sqlite3
+        def failed_write(*args, **kwargs):
+            raise sqlite3.OperationalError("fixture write failure")
+        with monkeypatch.context() as context:
+            context.setattr(kb, "_append_event", failed_write)
+            assert record()["classification"] == "infra"
         packet["reviewer_session_id"] = "forged"
         assert not record()["ok"]
         assert kb.complete_task(conn, source, result="done", metadata={"local_acceptance_task_id": review})
@@ -871,3 +878,27 @@ def test_target_branch_movement_rejects_unchanged_pr_cached_base(github):
     ok, receipt = _complete_with_no_required(github)
     assert not ok
     assert receipt["classification"] == "stale"
+
+
+@pytest.mark.platforms("linux")
+def test_prefix_match_deleted_ref_fails_closed(github):
+    github["branch_ref_response"] = [{"ref": "refs/heads/main-longer", "object": {"sha": "c" * 40}}]
+    ok, receipt = _complete_with_no_required(github)
+    assert not ok and "acceptance_basis" not in receipt
+
+
+@pytest.mark.platforms("linux")
+def test_independent_changes_requested_vetoes_other_reviewer(github):
+    approval = {"id": 5, "user": {"id": 20}, "state": "APPROVED", "commit_id": github["head"],
+                "author_association": "COLLABORATOR"}
+    request = dict(approval, id=6, user={"id": 21}, state="CHANGES_REQUESTED")
+    github["reviews"] = [approval, request]
+    assert not _complete_with_no_required(github, fault="no_run")[0]
+    github["reviews"].append(dict(request, id=7, state="DISMISSED"))
+    assert _complete_with_no_required(github, fault="no_run")[0]
+
+
+def test_external_packet_bytes_and_coordinator_identity():
+    from hermes_cli.kanban_pr_acceptance import _external_review_packet_bytes, _review_profile_identity
+    assert _external_review_packet_bytes({"z": "é", "a": 1}) == b'{"a":1,"z":"\\u00e9"}'
+    assert _review_profile_identity("coordinator") == _review_profile_identity("default") == "default"
