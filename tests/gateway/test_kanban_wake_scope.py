@@ -146,6 +146,7 @@ def test_slack_wake_falls_back_to_the_adapter_channel_workspace_map(tmp_path, mo
         chat_id=CHANNEL,
         chat_type="group",
         thread_id=THREAD,
+        user_id=USER,
         delivery_metadata={"thread_id": THREAD, "chat_type": "group"},
     )
 
@@ -165,6 +166,7 @@ def test_unknown_channel_keeps_the_previous_unscoped_wake(tmp_path, monkeypatch)
         platform="slack",
         chat_id=CHANNEL,
         chat_type="group",
+        user_id=USER,
     )
 
     adapter = _slack_adapter()
@@ -172,7 +174,7 @@ def test_unknown_channel_keeps_the_previous_unscoped_wake(tmp_path, monkeypatch)
 
     wake = _wake_source_from(adapter)
     assert wake.scope_id is None
-    assert build_session_key(wake) == f"agent:main:slack:group:{CHANNEL}"
+    assert build_session_key(wake) == f"agent:main:slack:group:{CHANNEL}:{USER}"
 
 
 def test_unscoped_platform_wake_key_is_byte_identical(tmp_path, monkeypatch):
@@ -225,3 +227,29 @@ def test_slack_adapter_reports_no_scope_for_ambiguous_channels():
     adapter._remember_channel_team("D_SHARED", "T_TWO")
 
     assert adapter.scope_id_for_chat("D_SHARED") is None
+
+def test_discord_channel_row_wakes_same_key_as_inbound_group(tmp_path, monkeypatch):
+    """AC-T1/5.5: Discord row stored as chat_type=channel must key like inbound group."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-discord-channel.db"))
+    kb.init_db()
+    channel_id = "123456789012345678"
+    user_id = "987654321098765432"
+    _completed_subscription(
+        platform="discord",
+        chat_id=channel_id,
+        chat_type="channel",  # Discord vocabulary persisted on the row
+        user_id=user_id,
+    )
+
+    adapter = UnscopedAdapter()
+    asyncio.run(_one_notifier_tick(monkeypatch, _runner(adapter, Platform.DISCORD)))
+
+    assert len(adapter.handled) == 1
+    wake = adapter.handled[0].source
+    # Inbound Discord channel message is built as chat_type="group" (no thread).
+    from gateway.session import SessionSource, build_session_key as bsk
+    inbound_source = SessionSource(platform=Platform.DISCORD, chat_id=channel_id,
+                                   chat_type="group", user_id=user_id)
+    assert bsk(wake) == bsk(inbound_source)
+    assert wake.chat_type == "group"
+

@@ -64,6 +64,46 @@ def _decode_notify_delivery_metadata(raw: Any) -> dict[str, Any]:
     return {str(key): value for key, value in data.items() if isinstance(value, _SCALAR_TYPES)}
 
 
+def _normalize_chat_type(value: Optional[str]) -> str:
+    return str(value or "").strip().lower()
+
+
+def validate_notify_sub_identity(
+    *,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    chat_type: Optional[str] = None,
+    user_id: Optional[str] = None,
+    user_id_alt: Optional[str] = None,
+    delivery_metadata: Optional[Mapping[str, Any]] = None,
+) -> tuple[bool, str]:
+    """Lightweight non-throwing identity/slot validation for a notify subscription.
+
+    Returns ``(ok, reason)``. A missing participant is *flagged* (ok=False) but not
+    treated as a hard error for DM/shared/detached/home-channel rows; callers decide
+    whether to warn. Never raises so auto-subscribe paths remain fail-open.
+    """
+    meta = dict(delivery_metadata) if isinstance(delivery_metadata, Mapping) else {}
+    if not str(chat_id or "").strip():
+        return False, "missing_chat_id"
+    if thread_id and str(thread_id) == str(chat_id):
+        return False, "thread_id_equals_chat_id"
+    ct = _normalize_chat_type(chat_type) or _normalize_chat_type(meta.get("chat_type"))
+    if ct == "dm":
+        return True, "ok"
+    if meta.get("shared_session") is True:
+        return True, "ok"
+    if meta.get("detached_route") or _normalize_chat_type(meta.get("route_kind")) == "detached":
+        return True, "ok"
+    if user_id or user_id_alt:
+        return True, "ok"
+    # Dashboard home-channel rows are shared broadcasts (documented exception).
+    if meta.get("home_channel"):
+        return True, "home_channel_no_participant"
+    return False, "missing_participant"
+
+
 def add_notify_sub(
     conn: sqlite3.Connection,
     *,
@@ -90,7 +130,18 @@ def add_notify_sub(
     into an existing row so re-subscribing never discards them. New subs start
     caught up (``last_event_id`` =
     ``MAX(task_events.id)``) so the notifier never replays history at boot.
+
+    Identity validation is non-throwing: rows missing a participant on a
+    non-DM/non-shared route are still created but flagged via
+    ``delivery_metadata["identity_validation"]`` so operators can see/repair
+    them (AC-I1 / #147522-preserving).
     """
+    if not str(chat_id or "").strip():
+        return
+    # Fork class B: thread_id == chat_id is the Discord channel/thread confusion.
+    # Flag for audit (AC-I1) but do not rewrite the stored key — legacy rows and
+    # route-gate tests depend on the original shape; wake-time normalisation handles it.
+    thread_equals_chat = bool(thread_id and chat_id and str(thread_id) == str(chat_id))
     valid_mode = delivery_mode if delivery_mode in _NOTIFY_DELIVERY_MODES else None
     # api_server is stateless: the adapter has no send(), the wake self-post IS
     # the delivery. A plain 'notify' default would leave those subs with no
@@ -99,7 +150,7 @@ def add_notify_sub(
     key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
         existing = conn.execute(
-            "SELECT delivery_metadata FROM kanban_notify_subs " + _SUB_KEY_WHERE,
+            "SELECT user_id, user_id_alt, chat_type, delivery_metadata FROM kanban_notify_subs " + _SUB_KEY_WHERE,
             key,
         ).fetchone()
         existing_metadata = _decode_notify_delivery_metadata(existing["delivery_metadata"]) if existing else {}
@@ -110,6 +161,22 @@ def add_notify_sub(
             # The column defaults to 'dm' when no type is given; the metadata copy records that a
             # caller really supplied one, which the notifier's route gate takes as evidence.
             merged_metadata["chat_type"] = chat_type
+        effective_user_id = user_id or (existing["user_id"] if existing else None)
+        effective_user_id_alt = user_id_alt or (existing["user_id_alt"] if existing else None)
+        # Use declared/existing chat_type for validation (do NOT treat the storage
+        # default 'dm' as evidence the caller proved it's a DM — unknown chat_type
+        # must still be flagged missing_participant per AC-I2/defect 3).
+        effective_chat_type = chat_type or (existing["chat_type"] if existing else None) or merged_metadata.get("chat_type")
+        ok, reason = validate_notify_sub_identity(
+            platform=platform, chat_id=chat_id, thread_id=thread_id, chat_type=effective_chat_type,
+            user_id=effective_user_id, user_id_alt=effective_user_id_alt, delivery_metadata=merged_metadata,
+        )
+        # Preserve an explicit caller-provided flag only when it is still true; otherwise record validation.
+        if thread_equals_chat:
+            merged_metadata["identity_validation"] = "thread_id_equals_chat_id"
+            merged_metadata.setdefault("identity_warning", "thread_id matched chat_id; treated as channel-level")
+        elif not (ok and merged_metadata.get("identity_validation") in {"ok", "home_channel_no_participant"}):
+            merged_metadata["identity_validation"] = reason
         metadata_json = _encode_notify_delivery_metadata(merged_metadata) if merged_metadata else None
         conn.execute(
             """
@@ -125,8 +192,8 @@ def add_notify_sub(
                 insert_mode, metadata_json, int(time.time()), task_id,
             ),
         )
-        # chat_type / delivery_mode are last-write-wins; delivery metadata
-        # preserves existing routing fields while supplied fields overwrite them.
+        # chat_type / delivery_mode are last-write-wins when explicitly provided;
+        # delivery metadata preserves existing routing fields while supplied fields overwrite them.
         # user_id, user_id_alt and notifier_profile only self-heal legacy rows lacking one.
         for column, value, fill_only in (
             ("chat_type", chat_type, False),

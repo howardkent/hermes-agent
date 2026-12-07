@@ -649,7 +649,7 @@ class _KanbanNotification:
 
     async def wake(self) -> None:
         """Wake the creator session (raises on failure): push adapters get a full SessionSource, non-push a raw self-post."""
-        from gateway.wake import deliver_wake
+        from gateway.wake import WakeNotAccepted, deliver_wake
         sub = self.sub
         if not self.is_push_adapter:
             # A served profile's raw-session wake runs in THAT profile's scope, in-process: the
@@ -673,10 +673,51 @@ class _KanbanNotification:
         # dashboard/group flows). handle_message() get_or_create_session's the target, so a mismatch only
         # ever degrades to a fresh session, never an exception.
         _delivery_meta = sub.get("delivery_metadata") or {}
-        _chat_type = str(sub.get("chat_type") or _delivery_meta.get("chat_type") or "").strip()
+        _raw_chat_type = str(sub.get("chat_type") or _delivery_meta.get("chat_type") or "").strip().lower()
+        _thread_id = sub.get("thread_id") or None
+        if _thread_id and str(_thread_id) == str(sub.get("chat_id") or ""):
+            logger.warning("kanban notifier: row %s/%s has thread_id == chat_id; treating as channel-level",
+                           self.task_id, sub.get("chat_id"))
+            _thread_id = None
+        _chat_type = _raw_chat_type
+        if not _chat_type:
+            try:
+                from gateway.channel_directory import lookup_channel_type
+                _chat_type = str(lookup_channel_type(self.platform_str, str(sub.get("chat_id") or "")) or "").strip().lower()
+            except Exception:
+                _chat_type = ""
+        if not _chat_type:
+            _chat_type = "group"
+        # Discord inbound channel messages use chat_type "group" (adapter.py); a row
+        # persisted as "channel" (Discord vocabulary) would key a different session.
+        # Normalise only this bounded Discord case; Slack/Telegram semantics differ.
+        if self.platform_str == "discord" and _chat_type == "channel" and not _thread_id:
+            _chat_type = "group"
+
+        user_id = sub.get("user_id") or None
+        user_id_alt = sub.get("user_id_alt") or None
+        _is_detached = bool(
+            _delivery_meta.get("detached_route")
+            or str(_delivery_meta.get("route_kind") or "").strip().lower() == "detached"
+        )
+        needs_participant = (
+            bool(getattr(getattr(self.runner, "config", None), "group_sessions_per_user", True))
+            and _chat_type != "dm"
+            and not _delivery_meta.get("shared_session")
+            and not _delivery_meta.get("home_channel")
+            and not _is_detached
+        )
+        if needs_participant and not (user_id or user_id_alt):
+            # Fail closed: rewinding is safe (WakeNotAccepted), creating a participant-less
+            # session would fork the conversation (#13 / #147522 class B).
+            _warn_unroutable_sub_once(
+                sub, self.platform_str,
+                "kanban notifier: refusing wake for %s on %s/%s (missing participant identity; reason=missing_participant)")
+            raise WakeNotAccepted("missing_participant", reason="missing_participant")
+
         _source = SessionSource(
-            platform=self.plat, chat_id=sub["chat_id"], chat_type=_chat_type or "group",
-            thread_id=sub.get("thread_id") or None, user_id=sub.get("user_id"), user_id_alt=sub.get("user_id_alt"),
+            platform=self.plat, chat_id=sub["chat_id"], chat_type=_chat_type,
+            thread_id=_thread_id, user_id=user_id, user_id_alt=user_id_alt,
             profile=self.sub_profile or None, scope_id=_wake_scope_id(self.adapter, sub),
             parent_chat_id=_delivery_meta.get("parent_chat_id"),
         )

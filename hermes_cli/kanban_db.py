@@ -1356,6 +1356,70 @@ def _inherit_notify_subs(
         """,
         (child_id, int(created_at if created_at is not None else time.time()), cursor, *parent_ids),
     )
+    # Self-heal: if a child row already exists with a NULL participant but a parent
+    # row carries one (or a flag), fill only the missing identity fields/flag.
+    conn.execute(
+        f"""
+        UPDATE kanban_notify_subs
+           SET user_id = COALESCE(user_id, (
+                   SELECT p.user_id FROM kanban_notify_subs p
+                    WHERE p.task_id IN ({placeholders})
+                      AND p.platform = kanban_notify_subs.platform
+                      AND p.chat_id = kanban_notify_subs.chat_id
+                      AND p.thread_id = kanban_notify_subs.thread_id
+                      AND p.user_id IS NOT NULL AND p.user_id != ''
+                    ORDER BY p.created_at DESC LIMIT 1
+               )),
+               user_id_alt = COALESCE(user_id_alt, (
+                   SELECT p.user_id_alt FROM kanban_notify_subs p
+                    WHERE p.task_id IN ({placeholders})
+                      AND p.platform = kanban_notify_subs.platform
+                      AND p.chat_id = kanban_notify_subs.chat_id
+                      AND p.thread_id = kanban_notify_subs.thread_id
+                      AND p.user_id_alt IS NOT NULL AND p.user_id_alt != ''
+                    ORDER BY p.created_at DESC LIMIT 1
+               ))
+         WHERE task_id = ?
+           AND (user_id IS NULL OR user_id = '' OR user_id_alt IS NULL OR user_id_alt = '')
+        """,
+        (*parent_ids, *parent_ids, child_id),
+    )
+    # Mark inherited rows that remain participant-less on non-DM routes.
+    rows = conn.execute(
+        "SELECT task_id, platform, chat_id, thread_id, user_id, user_id_alt, chat_type, delivery_metadata "
+        "FROM kanban_notify_subs WHERE task_id = ?",
+        (child_id,),
+    ).fetchall()
+    for r in rows:
+        meta = {}
+        raw = r["delivery_metadata"]
+        if raw:
+            try:
+                meta = json.loads(raw) if isinstance(raw, str) else (dict(raw) if isinstance(raw, dict) else {})
+            except Exception:
+                meta = {}
+        if (r["user_id"] or r["user_id_alt"]):
+            # Self-heal: a participant-bearing row must not keep a stale missing-participant flag
+            # (fill-only UPDATE above may have just made it participant-bearing).
+            if meta.get("identity_validation") in {"missing_participant", "inherited_missing_participant"}:
+                meta["identity_validation"] = "ok"
+                conn.execute(
+                    "UPDATE kanban_notify_subs SET delivery_metadata = ? WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=?",
+                    (json.dumps(meta, sort_keys=True, separators=(",", ":")), r["task_id"], r["platform"], r["chat_id"], r["thread_id"] or ""),
+                )
+            continue
+        ct = str(r["chat_type"] or meta.get("chat_type") or "").strip().lower()
+        if ct == "dm" or meta.get("shared_session") is True:
+            continue
+        if meta.get("home_channel"):
+            continue
+        if meta.get("identity_validation") in {"ok", "home_channel_no_participant"}:
+            continue
+        meta["identity_validation"] = "inherited_missing_participant"
+        conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_metadata = ? WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=?",
+            (json.dumps(meta, sort_keys=True, separators=(",", ":")), r["task_id"], r["platform"], r["chat_id"], r["thread_id"] or ""),
+        )
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:

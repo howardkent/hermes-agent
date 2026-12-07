@@ -1219,7 +1219,8 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
         _require_task(conn, task_id)
         kbn.add_notify_sub(
             conn, task_id=task_id, platform=platform, chat_id=home["chat_id"],
-            thread_id=home["thread_id"] or None, notifier_profile=_active_profile_name())
+            thread_id=home["thread_id"] or None, notifier_profile=_active_profile_name(),
+            delivery_metadata={"home_channel": True, "identity_validation": "home_channel_no_participant"})
         return {"ok": True, "task_id": task_id, "home_channel": home}
 
 
