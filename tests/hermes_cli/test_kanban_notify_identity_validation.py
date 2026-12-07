@@ -170,6 +170,26 @@ def test_inherit_notify_subs_flags_still_missing_participant(kanban_home):
     assert subs[0]["user_id"] is None
     assert subs[0]["delivery_metadata"]["identity_validation"] == "inherited_missing_participant"
 
+def test_inherit_notify_subs_self_heal_clears_stale_missing_flag(kanban_home):
+    """Self-heal fills participant and must also clear stale missing_participant flag."""
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        child = kb.create_task(conn, title="child", assignee="worker")
+        # Child already has a flagged row (missing participant) from a prior inheritance.
+        kbn.add_notify_sub(conn, task_id=child, platform="telegram", chat_id=GROUP,
+                           chat_type="group", user_id=None, user_id_alt=None)
+        subs = kbn.list_notify_subs(conn, child)
+        assert subs[0]["delivery_metadata"]["identity_validation"] == "missing_participant"
+        # Parent later gains a valid participant.
+        kbn.add_notify_sub(conn, task_id=parent, platform="telegram", chat_id=GROUP,
+                           chat_type="group", user_id=USER)
+        kb._inherit_notify_subs(conn, child, [parent])
+        subs = kbn.list_notify_subs(conn, child)
+    assert len(subs) == 1
+    assert subs[0]["user_id"] == USER
+    assert subs[0]["delivery_metadata"]["identity_validation"] == "ok"
+
+
 
 def test_resolve_participant_for_target_dm_returns_noop():
     uid, alt, reason = kc.resolve_participant_for_target("telegram", "123", chat_type="dm")

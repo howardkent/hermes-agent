@@ -1346,10 +1346,9 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
                     if s.get("platform") == args.platform and s.get("chat_id") == args.chat_id
                     and (s.get("thread_id") or "") == (thread_id or "")), None)
     validation = ((row or {}).get("delivery_metadata") or {}).get("identity_validation") if row else None
-    # Only warn loudly for definitive group-context missing participant; unknown/ambiguous
-    # chat_type is still flagged in metadata but not noisy on CLI.
-    known_group = str(args.chat_type or "").strip().lower() in {"group", "thread", "channel", "supergroup"}
-    if validation == "missing_participant" and known_group:
+    # AC-I2: warn whenever the participant is unresolved, regardless of chat_type.
+    # Unknown/None chat_type is still actionable (row is flagged); keep exit 0.
+    if validation == "missing_participant":
         print(
             f"warning: subscription for {args.task_id} on {args.platform}:{args.chat_id} "
             f"has identity_validation={validation}; provide --user-id/--user-id-alt to bind a participant",

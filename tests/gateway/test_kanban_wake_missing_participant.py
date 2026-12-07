@@ -123,3 +123,34 @@ def test_shared_session_without_participant_is_allowed(tmp_path, monkeypatch):
     asyncio.run(_one_notifier_tick(monkeypatch, _runner(adapter)))
 
     assert len(adapter.handled) == 1
+
+def test_home_channel_without_participant_is_delivered(tmp_path, monkeypatch):
+    """Dashboard home-channel rows are shared broadcasts (no participant)."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-home.db"))
+    kb.init_db()
+    _completed_subscription(platform="telegram", chat_id=GROUP, chat_type="group",
+                            user_id=None,
+                            delivery_metadata={"home_channel": True,
+                                               "identity_validation": "home_channel_no_participant"})
+
+    adapter = UnscopedAdapter()
+    asyncio.run(_one_notifier_tick(monkeypatch, _runner(adapter)))
+
+    assert len(adapter.handled) == 1
+    assert adapter.handled[0].source.chat_id == GROUP
+
+
+def test_detached_route_without_participant_is_delivered(tmp_path, monkeypatch):
+    """Detached routes short-circuit build_session_key; they need no participant."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-detached.db"))
+    kb.init_db()
+    _completed_subscription(platform="telegram", chat_id=GROUP, chat_type="group",
+                            user_id=None,
+                            delivery_metadata={"detached_route": "agent:main:detached:deadbeef",
+                                               "route_kind": "detached"})
+
+    adapter = UnscopedAdapter()
+    asyncio.run(_one_notifier_tick(monkeypatch, _runner(adapter)))
+
+    assert len(adapter.handled) == 1
+

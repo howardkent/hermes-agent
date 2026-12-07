@@ -227,3 +227,29 @@ def test_slack_adapter_reports_no_scope_for_ambiguous_channels():
     adapter._remember_channel_team("D_SHARED", "T_TWO")
 
     assert adapter.scope_id_for_chat("D_SHARED") is None
+
+def test_discord_channel_row_wakes_same_key_as_inbound_group(tmp_path, monkeypatch):
+    """AC-T1/5.5: Discord row stored as chat_type=channel must key like inbound group."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-discord-channel.db"))
+    kb.init_db()
+    channel_id = "123456789012345678"
+    user_id = "987654321098765432"
+    _completed_subscription(
+        platform="discord",
+        chat_id=channel_id,
+        chat_type="channel",  # Discord vocabulary persisted on the row
+        user_id=user_id,
+    )
+
+    adapter = UnscopedAdapter()
+    asyncio.run(_one_notifier_tick(monkeypatch, _runner(adapter, Platform.DISCORD)))
+
+    assert len(adapter.handled) == 1
+    wake = adapter.handled[0].source
+    # Inbound Discord channel message is built as chat_type="group" (no thread).
+    from gateway.session import SessionSource, build_session_key as bsk
+    inbound_source = SessionSource(platform=Platform.DISCORD, chat_id=channel_id,
+                                   chat_type="group", user_id=user_id)
+    assert bsk(wake) == bsk(inbound_source)
+    assert wake.chat_type == "group"
+

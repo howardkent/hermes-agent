@@ -60,13 +60,19 @@ def test_an_existing_threaded_subscription_is_inherited_deterministically(task, 
 
 def test_a_dm_with_nothing_to_infer_warns_and_an_explicit_thread_is_kept(task, capsys):
     _subscribe(task, "--platform", "telegram", "--chat-id", DM)
-    assert "DM root" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "DM root" in err
     assert _threads(task) == [""]
     with kbc.connect() as conn:
         other = kb.create_task(conn, title="explicit", assignee="worker")
     _subscribe(other, "--platform", "telegram", "--chat-id", DM, "--thread-id", "7")
     assert _threads(other) == ["7"]
-    assert "warning" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # No thread-inference warning (thread was explicit). AC-I2 may also emit an
+    # identity_validation warning when participant is unresolved and chat_type is
+    # unknown/omitted; that is correct and does not indicate a thread-inference bug.
+    assert "DM root" not in err
+    assert "inherited thread_id" not in err
 
 
 def _unsubscribe(*argv):

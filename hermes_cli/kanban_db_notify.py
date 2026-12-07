@@ -163,6 +163,9 @@ def add_notify_sub(
             merged_metadata["chat_type"] = chat_type
         effective_user_id = user_id or (existing["user_id"] if existing else None)
         effective_user_id_alt = user_id_alt or (existing["user_id_alt"] if existing else None)
+        # Use declared/existing chat_type for validation (do NOT treat the storage
+        # default 'dm' as evidence the caller proved it's a DM — unknown chat_type
+        # must still be flagged missing_participant per AC-I2/defect 3).
         effective_chat_type = chat_type or (existing["chat_type"] if existing else None) or merged_metadata.get("chat_type")
         ok, reason = validate_notify_sub_identity(
             platform=platform, chat_id=chat_id, thread_id=thread_id, chat_type=effective_chat_type,

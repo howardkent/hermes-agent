@@ -688,13 +688,24 @@ class _KanbanNotification:
                 _chat_type = ""
         if not _chat_type:
             _chat_type = "group"
+        # Discord inbound channel messages use chat_type "group" (adapter.py); a row
+        # persisted as "channel" (Discord vocabulary) would key a different session.
+        # Normalise only this bounded Discord case; Slack/Telegram semantics differ.
+        if self.platform_str == "discord" and _chat_type == "channel" and not _thread_id:
+            _chat_type = "group"
 
         user_id = sub.get("user_id") or None
         user_id_alt = sub.get("user_id_alt") or None
+        _is_detached = bool(
+            _delivery_meta.get("detached_route")
+            or str(_delivery_meta.get("route_kind") or "").strip().lower() == "detached"
+        )
         needs_participant = (
             bool(getattr(getattr(self.runner, "config", None), "group_sessions_per_user", True))
             and _chat_type != "dm"
             and not _delivery_meta.get("shared_session")
+            and not _delivery_meta.get("home_channel")
+            and not _is_detached
         )
         if needs_participant and not (user_id or user_id_alt):
             # Fail closed: rewinding is safe (WakeNotAccepted), creating a participant-less

@@ -1399,7 +1399,9 @@ def _inherit_notify_subs(
             except Exception:
                 meta = {}
         if (r["user_id"] or r["user_id_alt"]):
-            if meta.get("identity_validation") == "inherited_missing_participant":
+            # Self-heal: a participant-bearing row must not keep a stale missing-participant flag
+            # (fill-only UPDATE above may have just made it participant-bearing).
+            if meta.get("identity_validation") in {"missing_participant", "inherited_missing_participant"}:
                 meta["identity_validation"] = "ok"
                 conn.execute(
                     "UPDATE kanban_notify_subs SET delivery_metadata = ? WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=?",
@@ -1408,6 +1410,8 @@ def _inherit_notify_subs(
             continue
         ct = str(r["chat_type"] or meta.get("chat_type") or "").strip().lower()
         if ct == "dm" or meta.get("shared_session") is True:
+            continue
+        if meta.get("home_channel"):
             continue
         if meta.get("identity_validation") in {"ok", "home_channel_no_participant"}:
             continue

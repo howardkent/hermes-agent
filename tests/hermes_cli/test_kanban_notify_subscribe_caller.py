@@ -79,3 +79,20 @@ def test_an_explicit_alternate_id_is_not_paired_with_the_callers_primary(kanban_
     _subscribe(kanban_home, "--platform", "telegram", "--chat-id", GROUP, "--user-id-alt", "other-alt")
     row = _row(kanban_home)
     assert (row["user_id"], row["user_id_alt"]) == (None, "other-alt")
+
+def test_cross_chat_unknown_chat_type_unresolved_warns(kanban_home, monkeypatch, capsys):
+    """AC-I2: unresolved participant warns even when chat_type is unknown/omitted."""
+    # Subscribe to a *different* chat (cross-chat) with no chat_type and no session identity.
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_USER_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_USER_ID_ALT", raising=False)
+    with kbc.connect() as conn:
+        other = kb.create_task(conn, title="other chat", assignee="worker")
+    _subscribe(other, "--platform", "telegram", "--chat-id", "-100999")
+    err = capsys.readouterr().err
+    assert "identity_validation=missing_participant" in err
+    assert "provide --user-id/--user-id-alt" in err
+    row = _row(other)
+    assert row["delivery_metadata"]["identity_validation"] == "missing_participant"
+
