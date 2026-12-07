@@ -146,6 +146,7 @@ def test_slack_wake_falls_back_to_the_adapter_channel_workspace_map(tmp_path, mo
         chat_id=CHANNEL,
         chat_type="group",
         thread_id=THREAD,
+        user_id=USER,
         delivery_metadata={"thread_id": THREAD, "chat_type": "group"},
     )
 
@@ -165,6 +166,7 @@ def test_unknown_channel_keeps_the_previous_unscoped_wake(tmp_path, monkeypatch)
         platform="slack",
         chat_id=CHANNEL,
         chat_type="group",
+        user_id=USER,
     )
 
     adapter = _slack_adapter()
@@ -172,7 +174,7 @@ def test_unknown_channel_keeps_the_previous_unscoped_wake(tmp_path, monkeypatch)
 
     wake = _wake_source_from(adapter)
     assert wake.scope_id is None
-    assert build_session_key(wake) == f"agent:main:slack:group:{CHANNEL}"
+    assert build_session_key(wake) == f"agent:main:slack:group:{CHANNEL}:{USER}"
 
 
 def test_unscoped_platform_wake_key_is_byte_identical(tmp_path, monkeypatch):

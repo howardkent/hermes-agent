@@ -1241,6 +1241,75 @@ def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id,
             get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
 
 
+def resolve_participant_for_target(
+    platform: str,
+    chat_id: str,
+    thread_id=None,
+    chat_type: Optional[str] = None,
+    *,
+    delivery_metadata: Optional[dict] = None,
+) -> tuple[Optional[str], Optional[str], str]:
+    """Resolve a participant for a non-caller target chat without violating #147522.
+
+    Returns ``(user_id, user_id_alt, reason)``. Only the target conversation's own
+    stored origin/adapter-resolved identity is ever returned; the caller's identity
+    is never stamped onto another chat. Offline-safe: never requires a live gateway.
+    """
+    ct = str(chat_type or (delivery_metadata or {}).get("chat_type") or "").strip().lower()
+    if ct == "dm":
+        return None, None, "dm"
+    # Detached/shared routes are not participant-scoped.
+    try:
+        from gateway.session_detached import detached_route_of
+        from gateway.session import SessionSource
+        src = SessionSource(platform=platform, chat_id=chat_id, chat_type=ct or "group",
+                            thread_id=thread_id, detached_route=(delivery_metadata or {}).get("detached_route"))
+        if detached_route_of(src):
+            return None, None, "detached"
+    except Exception:
+        pass
+    if isinstance(delivery_metadata, dict) and delivery_metadata.get("shared_session") is True:
+        return None, None, "shared_session"
+
+    # Channel directory confirms the chat is known (offline, persisted).
+    try:
+        from gateway.channel_directory import lookup_channel_type
+        known_type = lookup_channel_type(str(platform or ""), str(chat_id or ""))
+    except Exception:
+        known_type = None
+
+    # Best-effort session-store lookup (only when reachable/offline store exists).
+    try:
+        from gateway.session import SessionSource, build_session_key
+        from persistence_assembly import open_persistence, profile_scope
+        from hermes_cli.profiles import current_profile_name, get_profile_dir, profile_exists
+        from pathlib import Path
+        profile = current_profile_name("default")
+        home = Path(get_profile_dir(profile)) if profile and profile != "default" and profile_exists(profile) else None
+        persistence = open_persistence(profile_scope(home=home))
+        try:
+            source = SessionSource(
+                platform=platform,
+                chat_id=str(chat_id or ""),
+                chat_type=ct or (known_type or "group"),
+                thread_id=thread_id,
+            )
+            key = build_session_key(source)
+            entry = persistence.store.sessions.get(key) if hasattr(persistence.store, "sessions") else None
+            origin = getattr(entry, "origin", None) if entry is not None else None
+            if isinstance(origin, dict):
+                uid = origin.get("user_id") or origin.get("user_id_alt")
+                if uid:
+                    return origin.get("user_id") or None, origin.get("user_id_alt") or None, "session_origin"
+        finally:
+            persistence.close()
+    except Exception:
+        pass
+
+    # Unknown/unresolved: do not guess, do not stamp caller.
+    return None, None, "unresolved"
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -1257,6 +1326,14 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         thread_id = resolve_subscribe_thread(conn, args)
         user_id, user_id_alt = _caller_identity_for_target(
             args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
+        identity_reason = "caller" if (user_id or user_id_alt) else None
+        if not (user_id or user_id_alt):
+            resolved_uid, resolved_alt, identity_reason = resolve_participant_for_target(
+                args.platform, args.chat_id, thread_id, args.chat_type, delivery_metadata=delivery_metadata)
+            if resolved_uid or resolved_alt:
+                user_id, user_id_alt = resolved_uid, resolved_alt
+        if identity_reason and identity_reason not in {"caller", "dm", "detached", "shared_session"}:
+            delivery_metadata["identity_resolution"] = identity_reason
         kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
             chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
@@ -1264,6 +1341,25 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
             delivery_metadata=delivery_metadata or None,
+        )
+        row = next((s for s in kbn.list_notify_subs(conn, args.task_id)
+                    if s.get("platform") == args.platform and s.get("chat_id") == args.chat_id
+                    and (s.get("thread_id") or "") == (thread_id or "")), None)
+    validation = ((row or {}).get("delivery_metadata") or {}).get("identity_validation") if row else None
+    # Only warn loudly for definitive group-context missing participant; unknown/ambiguous
+    # chat_type is still flagged in metadata but not noisy on CLI.
+    known_group = str(args.chat_type or "").strip().lower() in {"group", "thread", "channel", "supergroup"}
+    if validation == "missing_participant" and known_group:
+        print(
+            f"warning: subscription for {args.task_id} on {args.platform}:{args.chat_id} "
+            f"has identity_validation={validation}; provide --user-id/--user-id-alt to bind a participant",
+            file=sys.stderr,
+        )
+    elif validation == "thread_id_equals_chat_id":
+        print(
+            f"warning: subscription for {args.task_id} on {args.platform}:{args.chat_id} "
+            f"has identity_validation={validation}; thread_id was treated as channel-level",
+            file=sys.stderr,
         )
     print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "") + f" to {args.task_id}")
     return 0
@@ -1280,11 +1376,14 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
     for s in subs:
         thr = f":{s['thread_id']}" if s.get("thread_id") else ""
         dmode, ctype = s.get("delivery_mode") or "notify", s.get("chat_type") or "dm"
+        meta = s.get("delivery_metadata") or {}
+        validation = meta.get("identity_validation")
         extras = "".join((
             f"  owner={s['notifier_profile']}" if s.get("notifier_profile") else "",
             "" if ctype == "dm" else f"  chat_type={ctype}",
             f"  user_id_alt={s['user_id_alt']}" if s.get("user_id_alt") else "",
             "" if dmode == "notify" else f"  mode={dmode}",
+            f"  identity={validation}" if validation and validation != "ok" else "",
         ))
         print(f"  {s['task_id']:10s}  {s['platform']}:{s['chat_id']}{thr}  (since event {s['last_event_id']}){extras}")
     return 0
