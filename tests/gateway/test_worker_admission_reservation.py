@@ -283,3 +283,32 @@ def test_process_birth_is_create_time_where_psutil_applies_no_reference():
     assert process_birth(proc) == proc.create_time()
     assert _pid_alive_matches(os.getpid(), proc.create_time(), strict=True) is True
     assert get_process_start_time(os.getpid()) is not None
+
+
+
+@pytest.mark.parametrize("ended_at,stops", [(None, False), (999, False), (880, True)])
+def test_submitter_watchdog_handles_reaped_terminal_identity(tmp_path, monkeypatch, ended_at, stops):
+    import sqlite3
+    import threading
+    import time
+    from gateway import session_kanban
+
+    path = tmp_path / "kanban.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE task_runs (id, worker_pid, worker_started_at, ended_at)")
+        conn.execute("INSERT INTO task_runs VALUES (532, NULL, NULL, ?)", (ended_at,))
+    ticks = iter((False, True))
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", SimpleNamespace(wait=lambda _: next(ticks)))
+    monkeypatch.setattr(threading, "Thread", lambda target, **_: SimpleNamespace(start=target))
+    monkeypatch.setattr(time, "time", lambda: 1000)
+
+    def exit_worker(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(os, "_exit", exit_worker)
+    if stops:
+        with pytest.raises(SystemExit) as exc:
+            session_kanban._watch_submitter(path, 532)
+        assert exc.value.code == 1
+    else:
+        session_kanban._watch_submitter(path, 532)
