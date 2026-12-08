@@ -150,19 +150,24 @@ def _admit(runner: Any, loop: Any, params: dict, profile: Optional[str], receive
             return _answer(401, error="invalid fire token")
         if not job_id or not isinstance(job_id, str):
             return _answer(400, error="missing job_id")
-        from agent.estop import check_paused
-        if check_paused("cron-webhook", logger):
+        from agent import estop
+        if estop.check_paused("cron-webhook", logger):
             return _answer(503, error="hermes is paused (ESTOP)", job_id=job_id)
         # Parity with the built-in ticker: E2EE / relay-fronted platforms need the LIVE adapters.
         run_kwargs = {"adapters": _delivery_adapters(runner, profile), "loop": loop}
         if not provider_supports_split_fire(provider):
             # A legacy single-phase provider overrides ``fire_due``; the split path would bypass it.
-            _run_detached(job_id, _ADMISSIONS.release, provider.fire_due, job_id, **run_kwargs)
-            handoff["detached"] = True
+            with estop.admit_work() as admitted:
+                if not admitted:
+                    return _answer(503, error="hermes is paused (ESTOP)", job_id=job_id)
+                _run_detached(job_id, _ADMISSIONS.release, provider.fire_due, job_id, **run_kwargs)
+                handoff["detached"] = True
             return _answer(202, status="accepted", job_id=job_id)
         try:
             claimed_job = provider.claim_fire(
                 job_id, **provider_claim_fire_kwargs(provider, occurrence=params.get("fire_at")))
+        except estop.AdmissionPaused:
+            return _answer(503, error="hermes is paused (ESTOP)", job_id=job_id)
         except Exception:
             logger.exception("cron fire admission failed for %s", job_id)
             return _answer(503, error="cron fire admission failed", job_id=job_id)

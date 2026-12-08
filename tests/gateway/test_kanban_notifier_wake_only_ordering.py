@@ -128,6 +128,27 @@ def test_wake_only_success_advances_cursor_single_wake(tmp_path, monkeypatch):
     assert runner._kanban_sub_fail_counts == {}
 
 
+def test_estop_holds_the_wake_and_resumes_without_losing_the_event(tmp_path, monkeypatch):
+    from agent import estop
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-estop.db"))
+    kb.init_db()
+    tid = _make_completed_task("wake")
+    adapter = RecordingAdapter()
+    estop.engage()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert adapter.handled == []
+    assert len(_unseen_terminal_events(tid)) == 1
+    assert runner._kanban_sub_fail_counts == {}
+
+    estop.disengage()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert len(adapter.handled) == 1
+    assert _unseen_terminal_events(tid) == []
+
+
 def test_wake_only_failure_rewinds_and_redelivers(tmp_path, monkeypatch):
     """Wake fails: cursor rewound, counter bumped, event retried next tick."""
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-fail.db"))

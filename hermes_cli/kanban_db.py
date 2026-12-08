@@ -2215,6 +2215,24 @@ def _retry_status_for_run(
     return "review" if payload.get("source_status") == "review" else "ready"
 
 
+def defer_unadmitted_claim(conn: sqlite3.Connection, task_id: str, run_id: int, claim_lock: str) -> bool:
+    """Release a paused attempt without charging a failure. Caller holds the write transaction."""
+    if _latest_event(conn, task_id, 'owner_admitted', run_id) is not None:
+        return False
+    retry_status = _retry_status_for_run(conn, task_id, run_id)
+    cur = conn.execute(
+        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
+        "worker_pid = NULL, worker_started_at = NULL "
+        "WHERE id = ? AND status = 'running' AND current_run_id = ? AND claim_lock = ?",
+        (retry_status, task_id, run_id, claim_lock),
+    )
+    if cur.rowcount != 1:
+        return False
+    _end_run(conn, task_id, outcome='estop_deferred', status='reclaimed')
+    _append_event(conn, task_id, 'estop_deferred', {'retry_status': retry_status}, run_id=run_id)
+    return True
+
+
 # Run outcome -> lifecycle status a goal loop should report for a handed-off run.
 _RUN_OUTCOME_TERMINAL_STATUS = {
     "completed": "done",

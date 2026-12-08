@@ -483,6 +483,24 @@ def test_dispatch_dry_run(client):
     # DispatchResult is serialized as a dataclass dict.
     assert isinstance(body, dict)
 
+
+def test_dashboard_nudge_does_not_claim_or_spawn_during_estop(client, monkeypatch):
+    from agent import estop
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    spawns = []
+    monkeypatch.setattr(kbd, "_default_spawn", lambda task, *args, **kwargs: spawns.append(task.id))
+    response = client.post("/api/plugins/kanban/tasks", json={"title": "queued", "assignee": "default"})
+    task_id = response.json()["task"]["id"]
+    estop.engage()
+    response = client.post("/api/plugins/kanban/dispatch?max=8")
+    assert response.status_code == 200
+    assert response.json()["spawned"] == []
+    assert response.json()["paused"] is True
+    assert spawns == []
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, task_id).status == "ready"
+
 # ---------------------------------------------------------------------------
 # Triage column (new v1 status)
 # ---------------------------------------------------------------------------

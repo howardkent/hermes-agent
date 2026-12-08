@@ -213,13 +213,13 @@ class CronScheduler(ABC):
         redelivery of a slot a run already took is refused (``redelivered_occurrence_taken``)."""
         from cron.executions import create_execution, finish_execution, set_execution_occurrence
         from cron.jobs import claim_job_for_fire
+        from agent import estop
         from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
         from hermes_constants import get_hermes_home
 
         if run_elsewhere_for_home(get_hermes_home()) is not None:
             return None
 
-        execution = create_execution(job_id, source=self.name)
         claim_kwargs = {"return_job": True}
         if force:
             claim_kwargs["force"] = True
@@ -227,16 +227,20 @@ class CronScheduler(ABC):
             claim_kwargs["manual"] = True
         if occurrence:
             claim_kwargs["occurrence"] = occurrence
-        try:
-            claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
-            if isinstance(claimed_job, dict):
-                set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"))
-        except BaseException as exc:
-            finish_execution(
-                execution["id"], success=False,
-                error=f"Fire claim failed before dispatch: {type(exc).__name__}: {exc}",
-            )
-            raise
+        with estop.admit_work() as admitted:
+            if not admitted:
+                raise estop.AdmissionPaused("hermes is paused (ESTOP)")
+            execution = create_execution(job_id, source=self.name)
+            try:
+                claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
+                if isinstance(claimed_job, dict):
+                    set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"))
+            except BaseException as exc:
+                finish_execution(
+                    execution["id"], success=False,
+                    error=f"Fire claim failed before dispatch: {type(exc).__name__}: {exc}",
+                )
+                raise
         if not isinstance(claimed_job, dict):
             finish_execution(execution["id"], success=False, error="Fire claim was not acquired")
             return None

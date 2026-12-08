@@ -320,6 +320,10 @@ class _Collector:
 
     def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
         """Claim one subscription's unseen events; None when skipped or nothing new."""
+        from agent import estop
+
+        if sub.get("delivery_mode") in ("notify+wake", "wake") and estop.is_engaged():
+            return None
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
         if platform not in self.active_platforms:
@@ -649,7 +653,12 @@ class _KanbanNotification:
 
     async def wake(self) -> None:
         """Wake the creator session (raises on failure): push adapters get a full SessionSource, non-push a raw self-post."""
-        from gateway.wake import deliver_wake
+        from agent import estop
+        from gateway.wake import WakeNotAccepted, deliver_wake
+
+        if estop.is_engaged():
+            # The delivery loop rewinds the claimed cursor on a temporary refusal.
+            raise WakeNotAccepted("Kanban wake deferred by ESTOP", reason="estop_paused")
         sub = self.sub
         if not self.is_push_adapter:
             # A served profile's raw-session wake runs in THAT profile's scope, in-process: the

@@ -9,7 +9,9 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 
 def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):
+    from agent import estop
     from cron import jobs
+    from cron.executions import create_execution
     from gateway import run, session_cron
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
@@ -39,6 +41,13 @@ def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):
         policy = runner.adapters[next(iter(runner.adapters))].policies[receipt['session_id']]
         assert policy.model == 'per-job-model'
         assert policy.source == 'cron'
+        owned = create_execution('job', source='builtin')['id']
+        estop.engage()
+        with pytest.raises(AuthorityRefusal, match='estop_paused'):
+            await session_cron.operation(authority, 'submit', dict(params, request_id='unclaimed'), actor)
+        assert await session_cron.operation(authority, 'submit', params, actor) == receipt
+        owned_receipt = await session_cron.operation(authority, 'submit', dict(params, request_id=owned), actor)
+        assert owned_receipt['admission_id'] != receipt['admission_id']
 
     try:
         asyncio.run(probe())

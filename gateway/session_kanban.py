@@ -85,6 +85,7 @@ def kanban_launch_policy(task, cwd, config, private=None):
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
+    from agent import estop
     from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session
     from gateway.session_contract import Submission
@@ -125,7 +126,7 @@ async def run_task(connection, params):
     def admit_claim():
         # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
         # check and its marker share one write transaction, off the owner loop.
-        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+        with estop.admit_work() as admitted, connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
             # Either this exact attempt was already admitted to this session (retry after a
             # crash between session creation and admission), or the claim is still current
             # now; a reclaimed/closed task never reaches resume/submit.
@@ -138,12 +139,18 @@ async def run_task(connection, params):
                 task = kb.get_task(conn, params['task_id'])
                 if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
                     raise AuthorityRefusal('stale_kanban_claim')
+                if not admitted:
+                    kb.defer_unadmitted_claim(conn, task.id, task.current_run_id, task.claim_lock)
+                    return False
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
                     run_id=task.current_run_id)
+        return True
+
     from gateway.session_runtime_workers import tracked_write
-    await tracked_write(authority, admit_claim)
+    if not await tracked_write(authority, admit_claim):
+        raise AuthorityRefusal('estop_paused')
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.

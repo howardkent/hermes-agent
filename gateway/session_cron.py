@@ -197,6 +197,7 @@ async def operation(authority, name, params, actor=None):
         return state
     if name == 'submit':
         authority._require_admission_open()
+        from agent import estop
         from gateway.session_authorities import owner_scope
         # The job id, jobs file and gateway config belong to the OWNING profile.
         with owner_scope(authority):
@@ -212,9 +213,27 @@ async def operation(authority, name, params, actor=None):
             ref = restore_local_session(authority, ref['session_id'])
         from gateway.session_authority import admission_row
         store = authority_persistence(authority)
-        receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
-            epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
-            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
+
+        def admit():
+            with estop.admit_work() as admitted:
+                if not admitted:
+                    from cron.executions import get_execution
+
+                    # A scheduler claim that already owns this fire may finish its
+                    # handoff. An arbitrary new owner request has no such claim.
+                    with owner_scope(authority):
+                        execution = get_execution(params['request_id'])
+                    existing = store.admissions.find(principal_id=actor.subject, session_id=ref.session_id,
+                                                     request_id=request_id)
+                    in_flight = (execution and execution['job_id'] == params['job_id']
+                                 and execution['status'] in {'claimed', 'handoff_pending', 'running'})
+                    if not existing and not in_flight:
+                        raise AuthorityRefusal('estop_paused')
+                return admission_row(store.admissions.admit(
+                    epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
+                    payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0])
+
+        receipt = await tracked_write(authority, admit,
             then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
         return {'session_id': ref.session_id, 'admission_id': receipt.admission_id}
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:

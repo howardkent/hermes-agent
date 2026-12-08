@@ -12,13 +12,80 @@ empty ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+
+
+def test_estop_blocks_cli_dispatch_and_daemon(conn, monkeypatch, capsys):
+    from threading import Event
+
+    from agent import estop
+    from hermes_cli import kanban_ops
+
+    task_id = kb.create_task(conn, title="queued work", assignee="default")
+    spawns = []
+    monkeypatch.setattr(kbd, "_default_spawn", lambda task, *args, **kwargs: spawns.append(task.id))
+    estop.engage()
+    args = SimpleNamespace(dry_run=False, max=None, json=True)
+    assert kanban_ops._cmd_dispatch(args) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["spawned"] == [] and output["paused"] is True
+    stop = Event()
+    kbd.run_daemon(interval=0, stop_event=stop, on_tick=lambda result: stop.set())
+    assert spawns == []
+    assert kb.get_task(conn, task_id).status == "ready"
+    estop.disengage()
+    assert [row[0] for row in kbd.dispatch_once(conn).spawned] == [task_id]
+
+
+def test_estop_between_claim_and_spawn_keeps_original_lane(conn, monkeypatch):
+    from agent import estop
+    from hermes_cli import kanban_db_workspace as kbw
+
+    task_id = kb.create_task(conn, title="work staged for dispatch", assignee="default")
+    real_resolve = kbw.resolve_workspace
+
+    def pause_after_claim(task, **kwargs):
+        assert task.current_run_id is not None
+        estop.engage()
+        return real_resolve(task, **kwargs)
+
+    spawns = []
+    monkeypatch.setattr(kbw, "resolve_workspace", pause_after_claim)
+    result = kbd.dispatch_once(conn, spawn_fn=lambda task, *args, **kwargs: spawns.append(task.id))
+    assert spawns == []
+    assert result.spawned == []
+    task = kb.get_task(conn, task_id)
+    assert task.status == "ready"
+    assert task.current_run_id is None
+    assert task.consecutive_failures == 0
+    estop.disengage()
+    monkeypatch.setattr(kbw, "resolve_workspace", real_resolve)
+    assert [row[0] for row in kbd.dispatch_once(conn, spawn_fn=lambda *args: None).spawned] == [task_id]
+
+
+def test_admin_can_recover_interrupted_review_while_estop_holds_dispatch(conn, monkeypatch):
+    from agent import estop
+
+    task_id = kb.create_task(conn, title="implemented work", assignee="writer")
+    assert kb.request_review(conn, task_id, reviewer="default")
+    run = kb.claim_review_task(conn, task_id)
+    estop.engage()
+    assert kb.reclaim_task(conn, task_id, reason="worker exited")
+    result = kbd.dispatch_once(conn, spawn_fn=lambda *args: pytest.fail("launched during ESTOP"))
+    assert result.paused
+    assert kb.get_task(conn, task_id).status == "review"
+    assert kb.get_task(conn, task_id).assignee == run.assignee
+    estop.disengage()
+    monkeypatch.setattr(kbd, "review_dispatch_enabled", lambda: True)
+    assert [row[0] for row in kbd.dispatch_once(conn, spawn_fn=lambda *args: None).spawned] == [task_id]
 
 
 @pytest.fixture

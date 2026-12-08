@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Optional
@@ -27,6 +27,11 @@ SENTINEL_NAME = "ESTOP"
 # Per-component "logged already for this engagement" flags: log once per engagement, not per tick.
 _log_lock = threading.Lock()
 _logged_components: set[str] = set()
+_logger = logging.getLogger(__name__)
+
+
+class AdmissionPaused(RuntimeError):
+    """The ESTOP boundary deferred an attempted admission."""
 
 
 def sentinel_path() -> Path:
@@ -52,38 +57,64 @@ def _candidate_sentinel_paths() -> list:
 
 def is_engaged() -> bool:
     """True if ANY candidate sentinel exists; fail SAFE (True) on stat errors."""
-    saw_stat_error = False
     for path in _candidate_sentinel_paths():
         try:
-            if path.exists():
-                return True
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
-            saw_stat_error = True
-    return saw_stat_error
+            pass
+        return True
+    return False
+
+
+def _admission_lock():
+    from hermes_cli.auth import _auth_lock_holder_for, _file_lock
+
+    path = _canonical_root() / '.estop-admission.lock'
+    return _file_lock(path, _auth_lock_holder_for(path), 10, 'ESTOP admission lock busy')
+
+
+@contextmanager
+def admit_work():
+    """Serialize a short, synchronous admission handoff with native pause/resume.
+
+    Hold the lock through the claim, launch or durable admission marker only.
+    Work that has crossed its admission boundary runs after the lock is released.
+    """
+    if is_engaged():
+        yield False
+        return
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_admission_lock())
+        except OSError:
+            _logger.warning('ESTOP admission lock unavailable; deferring new work')
+            yield False
+            return
+        yield not is_engaged()
 
 
 def engage(reason: Optional[str] = None) -> Path:
     """Create the ESTOP sentinel. Idempotent; re-engaging updates the file."""
     path = sentinel_path()
-    payload = {"engaged_at": datetime.now(UTC).isoformat(), "reason": reason or None}
-    try:
+    with _admission_lock():
+        payload = {"engaged_at": datetime.now(UTC).isoformat(), "reason": reason or None}
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        with suppress(OSError):  # Best effort: an empty/partial sentinel still pauses (fail safe).
-            path.touch(exist_ok=True)
     return path
 
 
 def disengage() -> bool:
     """Remove every visible sentinel (process-local and fleet-root)."""
     lifted = False
-    for path in _candidate_sentinel_paths():
-        try:
-            path.unlink()
-            lifted = True
-        except (OSError, AttributeError):
-            continue
+    with _admission_lock():
+        for path in _candidate_sentinel_paths():
+            try:
+                path.unlink()
+                lifted = True
+            except FileNotFoundError:
+                continue
     return lifted
 
 

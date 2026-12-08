@@ -113,6 +113,36 @@ def kanban_owner(tmp_path, monkeypatch):
 _CONFIG = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
 
 
+def test_estop_refuses_unadmitted_claim_but_allows_admitted_retry(kanban_owner):
+    from agent import estop
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+
+    async def scenario():
+        try:
+            estop.engage()
+            with pytest.raises(AuthorityRefusal, match="estop_paused"):
+                await run_task(owner.connection, owner.params)
+            with connect_closing(board='owned') as conn:
+                task = kb.get_task(conn, owner.params['task_id'])
+                assert task.status == 'ready' and not task.current_run_id
+                assert task.consecutive_failures == 0
+                estop.disengage()
+                claimed = kb.claim_task(conn, task.id)
+            params = dict(owner.params, run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
+            first = await run_task(owner.connection, params)
+            estop.engage()
+            assert await run_task(owner.connection, params) == first
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['deny', 'approve'])
 def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_owner, mode):
     from gateway.session_authority import admission_row

@@ -3427,14 +3427,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # operator override). 503 + Retry-After reschedules the job via NAS
             # retry or the misfire backstop rather than silently dropping it —
             # matches _CRON_FIRE_RETRY_AFTER_SECONDS in web_routers/cron.py.
-            with suppress(ImportError):
-                from agent.estop import check_paused as _estop_check_paused
-                if _estop_check_paused("cron-webhook", logger):
-                    return web.json_response(
-                        {"error": "hermes is paused (ESTOP)", "job_id": job_id},
-                        status=503,
-                        headers={"Retry-After": str(60)},
-                    )
+            from agent import estop
+
+            def _paused_fire() -> web.Response:
+                return web.json_response(
+                    {"error": "hermes is paused (ESTOP)", "job_id": job_id},
+                    status=503,
+                    headers={"Retry-After": "60"},
+                )
+
+            if estop.check_paused("cron-webhook", logger):
+                return _paused_fire()
             from cron.scheduler_provider import provider_claim_fire_kwargs, provider_supports_split_fire, resolve_cron_scheduler
             provider = resolve_cron_scheduler()
             loop = asyncio.get_running_loop()
@@ -3454,12 +3457,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             if not provider_supports_split_fire(provider):
                 # A legacy single-phase provider overrides ``fire_due`` but inherits the base
                 # ``claim_fire``; the split path would silently bypass that override.
-                return _detach_fire(provider.fire_due, job_id)
+                with estop.admit_work() as admitted:
+                    if not admitted:
+                        return _paused_fire()
+                    return _detach_fire(provider.fire_due, job_id)
             # Persist the attempt + exact store owner before acknowledging NAS (a failure is retryable, the
             # reservation stays attached); ``fire_at`` lets a redelivery of a slot already taken lose.
             try:
                 claimed_job = await asyncio.to_thread(
                     provider.claim_fire, job_id, **provider_claim_fire_kwargs(provider, occurrence=(body or {}).get("fire_at")))
+            except estop.AdmissionPaused:
+                return _paused_fire()
             except Exception as exc:
                 logger.error("cron fire admission failed for %s: %s", job_id, exc)
                 return web.json_response({"error": "cron fire admission failed", "job_id": job_id}, status=503)

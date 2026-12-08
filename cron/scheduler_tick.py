@@ -1,10 +1,10 @@
 """In-process tick admission and dispatch; job execution stays in scheduler.py."""
 
 import concurrent.futures
-import contextlib
 import logging
 import time
 
+from agent import estop
 from cron import store_health
 from cron.constants import is_recurring
 
@@ -121,10 +121,8 @@ def _tick_admitted(
 
     try:
         # `hermes pause` ESTOP: skip dispatch, never touch in-flight runs; check_paused logs once.
-        with contextlib.suppress(ImportError):
-            from agent.estop import check_paused as _estop_check_paused
-            if _estop_check_paused("cron", _sched.logger):
-                return 0
+        if estop.check_paused("cron", _sched.logger):
+            return 0
 
         if can_dispatch is not None and not can_dispatch():
             _sched.logger.debug("Cron dispatch paused while gateway drains existing work")
@@ -137,64 +135,70 @@ def _tick_admitted(
         except Exception as _wt_exc:
             _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        due_jobs = _sched.get_due_jobs()
-        _sched._sweep_stale_inflight_for_tick(due_jobs)
-        if headless:
-            from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
-            due_jobs = refuse_agent_jobs_without_gateway(due_jobs)
+        # A fire scheduled before ESTOP remains admitted. Pair the due scan,
+        # occurrence advance and executor handoff with pause, then wait outside
+        # the lock so active jobs can finish while the operator holds new work.
+        with estop.admit_work() as admitted:
+            if not admitted:
+                return 0
+            due_jobs = _sched.get_due_jobs()
+            _sched._sweep_stale_inflight_for_tick(due_jobs)
+            if headless:
+                from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
+                due_jobs = refuse_agent_jobs_without_gateway(due_jobs)
 
-        if not due_jobs:
-            # Idle tick: skip config load + pool setup, but still reap crashed jobs' MCP orphans.
+            if not due_jobs:
+                # Idle tick: skip config load + pool setup, but still reap crashed jobs' MCP orphans.
+                if verbose:
+                    # Idle tick: skip config load + pool partitioning entirely (#33612 — the gateway ticker
+                    # calls tick(verbose=False) every 60s, so idle ticks previously fell through to
+                    # load_config()). Still run the post-tick MCP orphan sweep: main intentionally sweeps on
+                    # idle ticks so orphaned stdio children from crashed jobs are reaped even when nothing is
+                    # due.
+                    _sched.logger.info("%s - No jobs due", _sched._hermes_now().strftime('%H:%M:%S'))
+                store_health.recheck_idle()
+                _sched._sweep_mcp_orphans()
+                return 0
+
+            if store_health.dispatch_blocked(due_jobs):
+                # Known-unwritable store, re-probed at most once a minute: every advance/claim would
+                # fail, so skip them (the skip is recorded) and keep the tick's housekeeping alive.
+                _sched._sweep_mcp_orphans()
+                return 0
+
             if verbose:
-                # Idle tick: skip config load + pool partitioning entirely (#33612 — the gateway ticker
-                # calls tick(verbose=False) every 60s, so idle ticks previously fell through to
-                # load_config()). Still run the post-tick MCP orphan sweep: main intentionally sweeps on
-                # idle ticks so orphaned stdio children from crashed jobs are reaped even when nothing is
-                # due.
-                _sched.logger.info("%s - No jobs due", _sched._hermes_now().strftime('%H:%M:%S'))
-            store_health.recheck_idle()
-            _sched._sweep_mcp_orphans()
-            return 0
+                _sched.logger.info("%s - %s job(s) due", _sched._hermes_now().strftime('%H:%M:%S'), len(due_jobs))
 
-        if store_health.dispatch_blocked(due_jobs):
-            # Known-unwritable store, re-probed at most once a minute: every advance/claim would
-            # fail, so skip them (the skip is recorded) and keep the tick's housekeeping alive.
-            _sched._sweep_mcp_orphans()
-            return 0
+            # Advance next_run_at for recurring jobs FIRST, under the lock, before any execution
+            # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
+            # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
+            due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
+            if not due_jobs:
+                _sched._sweep_mcp_orphans()
+                return 0
 
-        if verbose:
-            _sched.logger.info("%s - %s job(s) due", _sched._hermes_now().strftime('%H:%M:%S'), len(due_jobs))
+            _max_workers = _sched._resolve_max_parallel_workers()
+            if verbose:
+                _sched.logger.info(
+                    "Running %d job(s) in parallel (max_workers=%s)",
+                    len(due_jobs),
+                    _max_workers if _max_workers else "unbounded")
 
-        # Advance next_run_at for recurring jobs FIRST, under the lock, before any execution
-        # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
-        # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
-        due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
-        if not due_jobs:
-            _sched._sweep_mcp_orphans()
-            return 0
+            def _process_job(job: dict) -> bool:
+                return _sched._process_due_job(job, adapters, loop, verbose)
 
-        _max_workers = _sched._resolve_max_parallel_workers()
-        if verbose:
-            _sched.logger.info(
-                "Running %d job(s) in parallel (max_workers=%s)",
-                len(due_jobs),
-                _max_workers if _max_workers else "unbounded")
-
-        def _process_job(job: dict) -> bool:
-            return _sched._process_due_job(job, adapters, loop, verbose)
-
-        # Persistent pool, non-blocking dispatch. Already-running jobs are skipped; mark_job_run
-        # re-arms next_run_at on completion, so no catch-up queue is needed.
-        _results: list = []
-        _all_futures: list = []
-        pool = _sched._get_parallel_pool(_max_workers)
-        for job in due_jobs:
-            fut = _sched._submit_with_guard(job, pool, _process_job)
-            if fut is None:
-                continue
-            _all_futures.append(fut)
-            if not sync:
-                _results.append(True)  # optimistically counted
+            # Persistent pool, non-blocking dispatch. Already-running jobs are skipped; mark_job_run
+            # re-arms next_run_at on completion, so no catch-up queue is needed.
+            _results: list = []
+            _all_futures: list = []
+            pool = _sched._get_parallel_pool(_max_workers)
+            for job in due_jobs:
+                fut = _sched._submit_with_guard(job, pool, _process_job)
+                if fut is None:
+                    continue
+                _all_futures.append(fut)
+                if not sync:
+                    _results.append(True)  # optimistically counted
 
         if sync:
             for f in concurrent.futures.as_completed(_all_futures):

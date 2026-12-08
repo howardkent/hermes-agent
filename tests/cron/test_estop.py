@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -67,6 +69,57 @@ def test_corrupt_sentinel_still_engages(hermes_home):
     state = estop.get_state()
     assert state is not None
     assert state.get("reason") is None
+
+
+def test_pause_serializes_with_an_in_progress_admission(hermes_home, monkeypatch):
+    from hermes_cli import auth
+
+    waiting = Event()
+    native_lock = auth._kernel_lock
+
+    def observe_contention(*args):
+        try:
+            return native_lock(*args)
+        except OSError:
+            waiting.set()
+            raise
+
+    monkeypatch.setattr(auth, '_kernel_lock', observe_contention)
+    with ThreadPoolExecutor(1) as executor:
+        with estop.admit_work() as admitted:
+            assert admitted
+            pause = executor.submit(estop.engage, 'maintenance')
+            assert waiting.wait(3), 'pause did not contend on the admission lock'
+            assert not estop.is_engaged()
+        pause.result(3)
+    with estop.admit_work() as admitted:
+        assert not admitted
+    estop.disengage()
+    with estop.admit_work() as admitted:
+        assert admitted
+
+
+def test_managed_cron_claim_defers_without_creating_execution(hermes_home, monkeypatch):
+    from cron import executions
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    def should_not_create(*args, **kwargs):
+        pytest.fail('a held cron fire created an execution')
+
+    monkeypatch.setattr(executions, 'create_execution', should_not_create)
+    estop.engage()
+    with pytest.raises(estop.AdmissionPaused):
+        InProcessCronScheduler().claim_fire('fixture', force=True)
+
+
+def test_tick_rechecks_estop_before_touching_due_jobs(hermes_home, monkeypatch):
+    from cron import scheduler, scheduler_tick
+
+    monkeypatch.setattr(scheduler_tick, '_pre_dispatch_housekeeping',
+                        lambda *_: estop.engage('during tick housekeeping'))
+    monkeypatch.setattr(scheduler, '_maybe_run_worktree_maintenance', lambda: None)
+    monkeypatch.setattr(scheduler, 'get_due_jobs', lambda: pytest.fail('held tick scanned due jobs'))
+    assert scheduler.tick(verbose=False) == 0
 
 
 # ── paused notice for new gateway turns ─────────────────────────────────────
@@ -255,7 +308,7 @@ def test_is_engaged_fails_safe_on_stat_error(hermes_home, monkeypatch):
     hold even when HERMES_HOME is misbehaving, matching the module's
     corrupt-sentinel doctrine."""
     class _BoomPath:
-        def exists(self):
+        def stat(self):
             raise OSError("permission denied")
 
     monkeypatch.setattr(estop, "sentinel_path", lambda: _BoomPath())

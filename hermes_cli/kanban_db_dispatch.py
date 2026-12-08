@@ -25,6 +25,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from agent import estop
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
@@ -72,6 +73,7 @@ class DispatchResult:
 
     reclaimed: int = 0
     promoted: int = 0
+    paused: bool = False
     reconciled_orphans: list[str] = field(default_factory=list)
     """``running`` cards requeued by :func:`reconcile_orphaned_running` (broken
     claim bookkeeping, dead/gone worker)."""
@@ -1954,7 +1956,11 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    with estop.admit_work() as admitted:
+        if not admitted:
+            result.paused = True
+            return False
+        claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
         return False
     try:
@@ -1979,7 +1985,13 @@ def _dispatch_lane_task(
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
-        pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+        with estop.admit_work() as admitted:
+            if not admitted:
+                with _kb.write_txn(conn):
+                    _kb.defer_unadmitted_claim(conn, claimed.id, claimed.current_run_id, claimed.claim_lock)
+                result.paused = True
+                return False
+            pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
@@ -2174,6 +2186,9 @@ def _dispatch_once_locked(
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
+    if estop.check_paused("kanban", _kb._log):
+        result.paused = True
+        return result
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
@@ -2226,7 +2241,7 @@ def _dispatch_once_locked(
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
+        if result.paused or (ready_budget is not None and spawned >= ready_budget):
             break
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -2241,7 +2256,7 @@ def _dispatch_once_locked(
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.
     for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
+        if result.paused or (spawn_budget is not None and spawned >= spawn_budget):
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])

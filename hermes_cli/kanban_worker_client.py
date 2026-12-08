@@ -48,7 +48,7 @@ class _Claim:
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
+    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, GatewayRPCError, outside_restart_wait
     from hermes_cli.gateway_owner_restart import restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
@@ -78,6 +78,9 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
+            if isinstance(exc, GatewayRPCError) and str(exc) == 'estop_paused':
+                print('ESTOP deferred this Kanban attempt to its original lane.', file=sys.stderr)
+                return 0
             if not restartable(exc):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
