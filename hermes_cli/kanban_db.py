@@ -3236,6 +3236,9 @@ def request_review(
     claim is only cleared with proof of ownership (``expected_run_id``) or
     ``force=True``. Returns ``bool``, or ``(ok, reason)`` with ``with_reason``.
 
+    This transition rejects PR-contract runs claimed from Review, preserving
+    the producer handoff while leaving the review claim active.
+
     ``metadata["artifacts"]`` names the handoff's deliverable
     files; a review handoff is the last implementer transition, and the
     *reviewer's* completion is what cleans the managed scratch workspace up, so
@@ -3265,10 +3268,18 @@ def request_review(
                 return _ret(False, "parent dependencies are not satisfied")
             trow = conn.execute(
                 "SELECT assignee, status, claim_lock, current_run_id, worker_pid, "
-                "worker_started_at FROM tasks WHERE id = ?", (task_id,),
+                "worker_started_at, completion_contract FROM tasks WHERE id = ?", (task_id,),
             ).fetchone()
             if trow is None:
                 return _ret(False, "task not found")
+            # Native creation stores local-only, OWNER/REPO, or an exact PR URL
+            # (validate_contract). Also tolerate unset legacy local contracts.
+            # Both this check and the transition run inside the same write transaction.
+            if (trow["status"] == "running"
+                    and trow["completion_contract"] not in (None, "", "local-only")
+                    and _retry_status_for_run(conn, task_id, trow["current_run_id"]) == "review"):
+                return _ret(False, "PR-contract run was claimed from Review. Complete the review, "
+                            "request changes, or release the claim for a review retry.")
             # Refuse to clear a live worker's claim without proof of ownership
             # (expected_run_id) or an explicit human override (force=True);
             # the same fence as complete_task (_claim_is_live).

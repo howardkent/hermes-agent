@@ -75,6 +75,44 @@ def _last_run(conn, tid):
     ).fetchone()
 
 
+@pytest.mark.parametrize('force', [False, True])
+@pytest.mark.parametrize('contract', ['example/project', 'https://github.com/example/project/pull/42'])
+def test_pr_review_claim_cannot_replace_producer_handoff(kanban_home, force, contract):
+    url = 'https://github.com/example/project/pull/42'
+    artifact = {'pr_url': url, 'head_sha': 'a' * 40, 'base_sha': 'b' * 40}
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title='Published change', assignee='author', completion_contract=contract)
+        producer = kb.claim_task(conn, tid).current_run_id
+        assert kb.request_review(conn, tid, reviewer='reviewer', expected_run_id=producer,
+                                 metadata={'review_artifact': artifact})
+        original = _events(conn, tid, 'review_requested')
+        assert original[0][1]['implementer'] == 'author'
+        assert kb.latest_run(conn, tid).metadata['review_artifact'] == artifact
+        reviewing = kb.claim_review_task(conn, tid).current_run_id
+        before = _events(conn, tid)
+
+        ok, reason = kb.request_review(conn, tid, reviewer='another-reviewer', expected_run_id=reviewing,
+                                       metadata={'review_artifact': artifact},
+                                       force=force, with_reason=True)
+
+        assert not ok and 'claimed from Review' in reason
+        assert _events(conn, tid) == before
+        assert kb.get_task(conn, tid).assignee == 'reviewer'
+        assert _row(conn, tid)['current_run_id'] == reviewing
+        assert _last_run(conn, tid)['outcome'] is None
+        assert kb.reclaim_task(conn, tid)
+        assert _row(conn, tid)['status'] == 'review'
+        assert _events(conn, tid, 'review_requested') == original
+        retry = kb.claim_review_task(conn, tid).current_run_id
+        assert kb.request_changes(conn, tid, reason='Fix the candidate', expected_run_id=retry)[0]
+        assert kb.get_task(conn, tid).assignee == 'author'
+        correction = kb.claim_task(conn, tid).current_run_id
+        corrected = dict(artifact, head_sha='c' * 40)
+        assert kb.request_review(conn, tid, expected_run_id=correction,
+                                 metadata={'review_artifact': corrected})
+        assert kb.latest_run(conn, tid).metadata['review_artifact'] == corrected
+
+
 # ---------------------------------------------------------------------------
 # Happy path: running -> review
 # ---------------------------------------------------------------------------
